@@ -28,10 +28,11 @@ The UI provides:
 
 - Video and output selection, including drag and drop.
 - Bottom-crop and normalized custom ROI modes with a generated preview montage.
+- Multiple visual ignore regions for fixed artwork, artist labels, and watermarks, with cross-frame previews and per-video settings.
 - Sampling, worker, subtitle-style, active-row, offset, confidence, and detector controls.
 - One-click restoration of all recommended processing defaults without clearing file paths.
 - Structured stage/OCR progress, ANSI-clean bounded logs with routine empty-frame messages collapsed, cooperative cancellation, and a process-tree fallback.
-- LRC preview, copy/open actions, persistent settings, and cache reuse.
+- LRC preview, copy/open actions, persistent settings, and cache reuse. After generation, the main action opens the LRC with its system default application; changing the input or generation settings restores the generate action.
 
 The GUI never imports RapidOCR, ONNX Runtime, or OpenCV itself. A worker CLI process owns those dependencies and communicates with the window through prefixed JSONL events.
 
@@ -44,6 +45,20 @@ The GUI never imports RapidOCR, ONNX Runtime, or OpenCV itself. A worker CLI pro
 - An optional multi-timestamp ROI preview before a full run.
 
 The default timestamp is the first stable sampled appearance of a subtitle line. Use `--offset-ms` to compensate for subtitles that appear before or after the vocal.
+
+## Exclude fixed text and watermarks
+
+Click **设置忽略区…** in the desktop subtitle-area panel. The app generates preview samples if needed, then opens an editor. Drag to add red rectangles, move or resize them, and switch sample times to check the same regions throughout the video. The green rectangle marks the subtitle ROI. Confirm the edit to update the preview; **清空** removes the current video's ignore regions.
+
+Regions are remembered for the current video file. They are masked before OCR without changing the source video. Changing regions invalidates OCR and downstream caches while extracted frames can be reused. Keep the rectangles close to the unwanted content: real lyrics inside a red rectangle are also masked.
+
+The CLI accepts repeated `--exclude-region x,y,width,height` options. Coordinates are normalized to the entire rotation-corrected display frame, using the same coordinate system as `--roi`:
+
+```powershell
+.\.venv\Scripts\python.exe main.py "D:\Videos\song.mp4" --crop-bottom-ratio 0.14 --exclude-region 0,0.6,0.25,0.4 --preview-roi
+```
+
+Remove `--preview-roi` to generate lyrics with the same exclusions.
 
 ## Requirements
 
@@ -72,6 +87,8 @@ For subtitles outside that area, provide normalized `x,y,width,height` coordinat
 ```powershell
 .\.venv\Scripts\python.exe main.py "D:\Videos\song.mp4" --roi 0.08,0.64,0.84,0.24 --preview-roi
 ```
+
+Automatic row selection uses box height, spacing, and supported subtitle positions to reduce background labels and equipment patterns. Temporal evidence consolidates OCR variations within a continuous subtitle event while preserving lyrics that appear again later. English and mixed-language lyrics are retained without a language blacklist.
 
 ## Generate an LRC draft
 
@@ -173,7 +190,7 @@ Unit tests use fixed OCR dictionaries and mocked media commands. Put private int
 
 - Timing precision is bounded by sampling rate: 4 FPS implies up to roughly 250 ms sampling error.
 - Two-line subtitles require a focused ROI or explicit `--active-row`; the MVP does not infer the currently sung row reliably.
-- Stable adjacent lines are preserved even when their OCR text is highly similar; `similar_to_previous` flags the ambiguity for review instead of silently merging a potentially real lyric.
+- OCR jitter within a continuous subtitle event is consolidated using timing, box geometry, and frame support. Stable, similar neighboring lyrics are retained and may be flagged with `similar_to_previous`. Overlapping background text and consistently incorrect OCR may still require manual correction.
 - The output is line-level LRC, not per-character karaoke timing.
 - The default `line` mode is the supported path. `typewriter` and `auto` are auxiliary modes.
 

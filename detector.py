@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from statistics import fmean
+from statistics import fmean, median
 from typing import Any
 
 from config import (
@@ -27,6 +27,8 @@ _MIN_VISUAL_SPACE_VOTES = 2
 _MIN_VISUAL_SPACE_RATIO = 0.30
 _LINE_OCR_VARIANT_MIN_SIMILARITY = 95.0
 _LINE_OCR_VARIANT_EXTRA_CONFIRM_FRAMES = 1
+_LINE_OCR_CONTEXT_FRAMES = 64
+_LINE_OCR_CONTEXT_SECONDS = 8.0
 
 
 def _finite_float(value: object, default: float) -> float:
@@ -378,6 +380,11 @@ def _public_candidate(candidate: Candidate) -> dict[str, Any]:
 
 
 def _representative_candidate(cluster: Sequence[Candidate], style: str) -> Candidate:
+    reference = cluster[0].get("_ocr_reference") if style == "line" else None
+    if reference:
+        matching = [item for item in cluster if item["match_text"] == reference]
+        if matching:
+            return max(matching, key=lambda item: item["confidence"])
     if style == "typewriter":
         tail = cluster[-max(3, min(5, len(cluster))):]
         return max(
@@ -463,6 +470,8 @@ def _cluster_matches(
     style: str,
     threshold: float,
 ) -> bool:
+    if style == "line" and _same_ocr_event(cluster, candidate):
+        return True
     representative = _representative_candidate(cluster, style)
     return same_line(
         representative,
@@ -470,6 +479,422 @@ def _cluster_matches(
         style=style,
         threshold=threshold,
     )
+
+
+def _same_ocr_event(cluster: Sequence[Candidate], candidate: Candidate) -> bool:
+    event = candidate.get("_ocr_event")
+    return event is not None and cluster[-1].get("_ocr_event") == event
+
+
+def _same_line_extent(left: Candidate, right: Candidate) -> bool:
+    left_box = _box_bounds(left.get("box"))
+    right_box = _box_bounds(right.get("box"))
+    if left_box is None or right_box is None:
+        return False
+    if not all(math.isfinite(value) for value in (*left_box, *right_box)):
+        return False
+    if not _same_visual_row(left_box, right_box):
+        return False
+    height = max(left_box[3] - left_box[1], right_box[3] - right_box[1], 1.0)
+    return max(abs(left_box[0] - right_box[0]), abs(left_box[2] - right_box[2])) <= height * 0.45
+
+
+def _split_ascii_affix(left: str, right: str) -> tuple[str, str] | None:
+    """拆分紧贴中文主体的首尾短 ASCII 字母/数字附着串。"""
+
+    if len(right) <= len(left):
+        return None
+    start = right.find(left)
+    if start == -1:
+        return None
+    prefix = right[:start]
+    suffix = right[start + len(left):]
+    total_extra = len(prefix) + len(suffix)
+    if not 1 <= total_extra <= 6:
+        return None
+    if not all(char.isascii() and char.isalnum() for char in prefix + suffix):
+        return None
+    return prefix, suffix
+
+
+def _is_fused_ascii_affix(reference: Candidate, candidate: Candidate) -> bool:
+    """判断附着短 ASCII 缀是否在显示文本中与歌词主体无空格直接粘连。"""
+
+    left = reference["match_text"]
+    right = candidate["match_text"]
+    parts = _split_ascii_affix(left, right)
+    if parts is None:
+        return False
+    prefix, suffix = parts
+    display_text = str(candidate.get("display_text", ""))
+    if not display_text:
+        return False
+
+    prefix_end = len(prefix)
+    body_end = prefix_end + len(left)
+    saw_prefix_end = prefix_end == 0
+    prefix_gap_has_space = False
+    saw_body_end = False
+    suffix_gap_has_space = False
+    match_pos = 0
+
+    for char in display_text:
+        if char.isspace():
+            if prefix_end > 0 and saw_prefix_end and match_pos == prefix_end:
+                prefix_gap_has_space = True
+            if suffix and saw_body_end and match_pos == body_end:
+                suffix_gap_has_space = True
+            continue
+        contribution = normalize_match_text(char)
+        if not contribution:
+            continue
+        match_pos += len(contribution)
+        if prefix_end > 0 and not saw_prefix_end and match_pos >= prefix_end:
+            saw_prefix_end = True
+        if suffix and not saw_body_end and match_pos >= body_end:
+            saw_body_end = True
+
+    if prefix and prefix_gap_has_space:
+        return False
+    if suffix and suffix_gap_has_space:
+        return False
+    return True
+
+
+def _line_ocr_relation(reference: Candidate, candidate: Candidate) -> str | None:
+    """Recognize bounded internal corruption or a small Latin edge attachment.
+
+    This is only a proposal for a complete, continuously sampled event. Multiple
+    observations must corroborate it before the state machine accepts a variant.
+    """
+
+    left = reference["match_text"]
+    right = candidate["match_text"]
+    if left == right:
+        return "exact" if _same_line_extent(reference, candidate) else None
+    if not _same_visual_row(reference.get("box"), candidate.get("box")):
+        return None
+
+    if len(right) <= len(left) and _same_line_extent(reference, candidate):
+        prefix = 0
+        for first, second in zip(left, right):
+            if first != second:
+                break
+            prefix += 1
+        suffix = 0
+        for first, second in zip(left[prefix:][::-1], right[prefix:][::-1]):
+            if first != second:
+                break
+            suffix += 1
+        if (
+            prefix >= 3
+            and suffix >= 3
+            and levenshtein_distance(left, right) <= min(4, len(left) // 4)
+        ):
+            return "internal"
+
+    affix_parts = _split_ascii_affix(left, right)
+    if affix_parts is None:
+        return None
+    affix_prefix, affix_suffix = affix_parts
+    reference_box = _box_bounds(reference.get("box"))
+    candidate_box = _box_bounds(candidate.get("box"))
+    if reference_box is None or candidate_box is None:
+        return None
+    if not all(math.isfinite(value) for value in (*reference_box, *candidate_box)):
+        return None
+    height = max(reference_box[3] - reference_box[1], candidate_box[3] - candidate_box[1], 1.0)
+    ref_width = max(reference_box[2] - reference_box[0], 1.0)
+
+    def valid_extension(extra: str, *, is_suffix: bool) -> bool:
+        moving_edge = 2 if is_suffix else 0
+        extension = (candidate_box[moving_edge] - reference_box[moving_edge]) * (1 if is_suffix else -1)
+        expected = max(
+            (len(extra) + 1) * ref_width / len(left),
+            height * 4.5,
+        )
+        return -height * 0.25 <= extension <= expected
+
+    if affix_prefix and affix_suffix:
+        if valid_extension(affix_prefix, is_suffix=False) and valid_extension(affix_suffix, is_suffix=True):
+            return "affix"
+        return None
+
+    is_suffix = bool(affix_suffix)
+    extra = affix_suffix if is_suffix else affix_prefix
+    fixed_edge = 0 if is_suffix else 2
+    if (
+        abs(reference_box[fixed_edge] - candidate_box[fixed_edge]) <= height * 0.65
+        and valid_extension(extra, is_suffix=is_suffix)
+    ):
+        return "affix"
+    return None
+
+
+def _mark_line_ocr_events(
+    candidates: Sequence[Candidate],
+    *,
+    confidence_threshold: float,
+    switch_confirm_frames: int,
+    continuity_gap: float,
+) -> None:
+    """Use stable observed text as an anchor; never chain fuzzy comparisons.
+
+    Missing interior characters leave the physical line extent unchanged. An
+    attached background word can extend one edge while the other stays fixed.
+    Both need several inconsistent readings, or a low-confidence error bracketed
+    by the same text. Stable A/B and A/B/A lyrics remain independent events.
+    """
+
+    def usable(candidate: Candidate) -> bool:
+        return bool(
+            candidate["match_text"]
+            and candidate.get("status") != "low_confidence"
+            and candidate["confidence"] >= confidence_threshold
+            and _box_bounds(candidate.get("box")) is not None
+        )
+
+    def runs(start: int, end: int) -> list[tuple[int, int]]:
+        result: list[tuple[int, int]] = []
+        for index in range(start, end):
+            if result and candidates[index]["match_text"] == candidates[result[-1][0]]["match_text"]:
+                result[-1] = (result[-1][0], index + 1)
+            else:
+                result.append((index, index + 1))
+        return result
+
+    # Requiring two real observations also protects a requested one-frame mode
+    # from acquiring a consensus based on one lucky OCR reading.
+    anchor_frames = max(2, switch_confirm_frames)
+    anchors: list[tuple[int, int]] = []
+    start = 0
+    for index in range(1, len(candidates) + 1):
+        if (
+            index < len(candidates)
+            and usable(candidates[index - 1])
+            and usable(candidates[index])
+            and candidates[index]["time"] - candidates[index - 1]["time"] <= continuity_gap
+            and candidates[index]["match_text"] == candidates[start]["match_text"]
+            and _same_line_extent(candidates[start], candidates[index])
+        ):
+            continue
+        if index - start >= anchor_frames and usable(candidates[start]):
+            anchors.append((start, index))
+        start = index
+
+    anchors.sort(key=lambda span: (-len(candidates[span[0]]["match_text"]), span[0]))
+    stable_limit = max(3, switch_confirm_frames + 1)
+    text_runs = [(0, 0)] * len(candidates)
+    for begin, end in runs(0, len(candidates)):
+        for index in range(begin, end):
+            text_runs[index] = (begin, end)
+    checked_windows: dict[tuple[Any, ...], tuple[int, int, int]] = {}
+    generation = 0
+    for anchor_start, anchor_end in anchors:
+        reference = candidates[anchor_start]
+        text = reference["match_text"]
+        hanzi_count = sum("\u3400" <= char <= "\u9fff" for char in text)
+        if reference.get("_ocr_event") is not None or hanzi_count < 4:
+            continue
+        allow_internal = len(text) >= 8 and hanzi_count >= 5
+        # Time/frame do not affect a relation. Equivalent anchors can reuse a
+        # failed window until another reference marks frames inside that window.
+        signature = (text, _box_bounds(reference.get("box")), min(reference["confidence"], 0.90))
+        checked = checked_windows.get(signature)
+        if checked and checked[2] == generation and checked[0] <= anchor_start and anchor_end <= checked[1]:
+            continue
+        left, right = anchor_start, anchor_end
+        # Keep the complete stable anchor. Only extra context used to merge OCR
+        # jitter is bounded, including lookahead probes for stable alternatives.
+        left_limit = max(0, anchor_start - _LINE_OCR_CONTEXT_FRAMES)
+        right_limit = min(len(candidates), anchor_end + _LINE_OCR_CONTEXT_FRAMES)
+        left_time = candidates[anchor_start]["time"] - _LINE_OCR_CONTEXT_SECONDS
+        right_time = candidates[anchor_end - 1]["time"] + _LINE_OCR_CONTEXT_SECONDS
+        relations: dict[int, str | None] = {}
+
+        def in_context(index: int) -> bool:
+            return (
+                left_limit <= index < right_limit
+                and left_time <= candidates[index]["time"] <= right_time
+            )
+
+        def same_shifted_line(neighbor: Candidate, candidate: Candidate) -> bool:
+            """容忍同一句完整字幕在镜头微移时的平滑边界偏移。"""
+            neighbor_box = _box_bounds(neighbor.get("box"))
+            candidate_box = _box_bounds(candidate.get("box"))
+            if neighbor_box is None or candidate_box is None:
+                return False
+            if not _same_visual_row(neighbor_box, candidate_box):
+                return False
+            height = max(neighbor_box[3] - neighbor_box[1], candidate_box[3] - candidate_box[1], 1.0)
+            return max(
+                abs(neighbor_box[0] - candidate_box[0]),
+                abs(neighbor_box[2] - candidate_box[2]),
+            ) <= height * 0.65
+
+        def extends(index: int, direction: int) -> bool:
+            if not (
+                in_context(index)
+                and usable(candidates[index])
+                and abs(candidates[index]["time"] - candidates[index - direction]["time"]) <= continuity_gap
+                and candidates[index].get("_ocr_event") is None
+            ):
+                return False
+            if index not in relations:
+                relation = _line_ocr_relation(reference, candidates[index])
+                if (
+                    relation is None
+                    and candidates[index]["match_text"] == text
+                    and same_shifted_line(candidates[index - direction], candidates[index])
+                ):
+                    relation = "exact"
+                relations[index] = relation
+            return relations[index] is not None
+
+        def stable_alternative(index: int, direction: int) -> bool:
+            alternative = candidates[index]["match_text"]
+            if alternative == text:
+                return False
+            begin, end = text_runs[index]
+            available = end - index if direction == 1 else index - begin + 1
+            required = stable_limit if available >= stable_limit else anchor_frames
+            if available < required:
+                return False
+            indices = [index + offset * direction for offset in range(required)]
+            # A stable text run straddling the context edge is a possible new
+            # lyric. Missing lookahead is not evidence that it is OCR jitter.
+            if any(not in_context(position) for position in indices):
+                return True
+            if not all(extends(position, direction) for position in indices):
+                return False
+            if required == stable_limit:
+                return True
+            if all(
+                relations.get(position) == "affix"
+                and _is_fused_ascii_affix(reference, candidates[position])
+                for position in indices
+            ):
+                # 无空格紧粘在主句上的短 ASCII 附着可能是持续 2 帧的背景文字粘连，先纳入窗口再统一校验
+                return False
+            confidence = max(candidates[position]["confidence"] for position in indices)
+            # Whether both stable neighbors are reachable is checked below.
+            # Defer this possible recovered error instead of cutting it early.
+            if confidence < 0.80 and reference["confidence"] - confidence >= 0.10:
+                return False
+            return len(alternative) == len(text) or all(
+                left <= index - offset * direction < right
+                and candidates[index - offset * direction]["match_text"] == text
+                for offset in range(1, anchor_frames + 1)
+            )
+
+        while left > 0 and extends(left - 1, -1):
+            if stable_alternative(left - 1, -1):
+                break
+            left -= 1
+        while right < len(candidates) and extends(right, 1):
+            if stable_alternative(right, 1):
+                break
+            right += 1
+
+        # Confirmed alternatives next to a stable anchor are transitions, even
+        # when a different part of this window contains genuine OCR jitter.
+        blocks = runs(left, right)
+        for position, (run_start, run_end) in enumerate(blocks):
+            alternative = candidates[run_start]["match_text"]
+            if alternative == text:
+                continue
+            neighbors = blocks[max(0, position - 1):position] + blocks[position + 1:position + 2]
+            stable_neighbors = sum(
+                candidates[begin]["match_text"] == text and end - begin >= anchor_frames
+                for begin, end in neighbors
+            )
+            confidence = max(item["confidence"] for item in candidates[run_start:run_end])
+            fused_affix = (
+                run_end - run_start < stable_limit
+                and all(
+                    relations.get(idx) == "affix"
+                    and _is_fused_ascii_affix(reference, candidates[idx])
+                    for idx in range(run_start, run_end)
+                )
+            )
+            recovered_error = (
+                stable_neighbors == 2
+                and confidence < 0.80
+                and reference["confidence"] - confidence >= 0.10
+            )
+            confirmed_change = (
+                run_end - run_start >= anchor_frames
+                and (len(alternative) == len(text) or stable_neighbors > 0)
+                and not recovered_error
+                and not fused_affix
+            )
+            if run_end - run_start < stable_limit and not confirmed_change:
+                continue
+            if run_end <= anchor_start:
+                left = run_end
+            elif run_start >= anchor_end:
+                right = min(right, run_start)
+        checked_windows[signature] = (left, right, generation)
+        window = candidates[left:right]
+        alternatives = [item for item in window if item["match_text"] != text]
+        if not alternatives:
+            continue
+        kinds = {
+            relations[index]
+            for index in range(left, right)
+            if candidates[index]["match_text"] != text
+        }
+        distinct = {item["match_text"] for item in alternatives}
+        reference_count = len(window) - len(alternatives)
+        alternative_runs = [
+            (run_start, run_end)
+            for run_start, run_end in runs(left, right)
+            if candidates[run_start]["match_text"] != text
+        ]
+        recovered = (
+            window[0]["match_text"] == text
+            and window[-1]["match_text"] == text
+        )
+        if kinds == {"affix"}:
+            all_fused = all(_is_fused_ascii_affix(reference, item) for item in alternatives)
+            corroborated = (
+                reference_count >= max(3, anchor_frames)
+                and len(alternatives) <= reference_count
+                and (
+                    (
+                        len(distinct) >= 2
+                        and all(end - begin < anchor_frames for begin, end in alternative_runs)
+                    )
+                    or (
+                        all_fused
+                        and all(end - begin < stable_limit for begin, end in alternative_runs)
+                        and (
+                            len(distinct) >= 2
+                            or reference["confidence"] > max(item["confidence"] for item in alternatives)
+                        )
+                    )
+                )
+            )
+        elif kinds == {"internal"} and allow_internal:
+            unstable_readings = any(end - begin < anchor_frames for begin, end in alternative_runs)
+            corroborated = (
+                len(distinct) >= 2
+                and unstable_readings
+                and (recovered or any(len(variant) < len(text) for variant in distinct))
+            ) or (
+                recovered
+                and len(alternative_runs) == 1
+                and len(alternatives) < stable_limit
+                and max(item["confidence"] for item in alternatives) < 0.80
+                and reference["confidence"] - max(item["confidence"] for item in alternatives) >= 0.10
+            )
+        else:
+            corroborated = False
+        if corroborated:
+            generation += 1
+            for item in window:
+                item["_ocr_event"] = anchor_start
+                item["_ocr_reference"] = text
 
 
 def _is_near_exact_line_variant(
@@ -489,6 +914,8 @@ def _is_near_exact_line_variant(
     left_text = representative["match_text"]
     right_text = candidate["match_text"]
     if not left_text or len(left_text) != len(right_text):
+        return False
+    if not any("\u3400" <= char <= "\u9fff" for char in left_text):
         return False
     if levenshtein_distance(left_text, right_text) != 1:
         return False
@@ -612,6 +1039,20 @@ def detect_line_switches(
     ]
     candidates.sort(key=lambda item: (item["time"], item["_source_index"]))
 
+    sampling_gaps = [
+        right["time"] - left["time"]
+        for left, right in zip(candidates, candidates[1:])
+        if right["time"] > left["time"]
+    ]
+    continuity_gap = max(0.75, median(sampling_gaps) * 3) if sampling_gaps else 0.75
+    if effective_style == "line" and same_threshold < 100:
+        _mark_line_ocr_events(
+            candidates,
+            confidence_threshold=confidence_threshold,
+            switch_confirm_frames=switch_confirm_frames,
+            continuity_gap=continuity_gap,
+        )
+
     lines: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     low_confidence: list[dict[str, Any]] = []
@@ -645,12 +1086,35 @@ def detect_line_switches(
             )
         ):
             required_frames += _LINE_OCR_VARIANT_EXTRA_CONFIRM_FRAMES
-        if len(pending) >= required_frames:
-            close_current()
-            current = pending
-            pending = []
+        if len(pending) < required_frames:
+            return
+        if (
+            current
+            and effective_style == "line"
+            and switch_confirm_frames >= 2
+            and pending[0].get("_ocr_event") is None
+            and max(Counter(item["match_text"] for item in pending).values()) < switch_confirm_frames
+            and any(
+                _cluster_matches(
+                    current,
+                    item,
+                    style=effective_style,
+                    threshold=same_threshold,
+                )
+                for item in pending
+            )
+        ):
+            # 防止与当前行高度相似的单帧 OCR 抖动（如繁简混杂叠加单字误识）互不重复却抱团晋升为新行
+            return
+        close_current()
+        current = pending
+        pending = []
 
-    for candidate in candidates:
+    for index, candidate in enumerate(candidates):
+        if index and candidate["time"] - candidates[index - 1]["time"] > continuity_gap:
+            close_current()
+            reject_pending("time_gap")
+            blank_streak = 0
         if candidate.get("status") == "low_confidence":
             item = _public_candidate(candidate)
             item["reason"] = "low_confidence"
@@ -688,6 +1152,7 @@ def detect_line_switches(
 
         if (
             _text_was_observed(current, candidate)
+            or (effective_style == "line" and _same_ocr_event(current, candidate))
             or (
                 effective_style == "typewriter"
                 and _cluster_matches(

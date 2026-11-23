@@ -356,3 +356,191 @@ def test_create_roi_preview_writes_unicode_montage(
     assert result["sample_count"] == 3
     assert [sample["status"] for sample in result["samples"]] == ["ok", "ok", "ok"]
     json.dumps(result, ensure_ascii=False)
+
+
+def _stub_preview_capture(
+    monkeypatch: pytest.MonkeyPatch, frame: object, *, fail_reads: tuple[int, ...] = (),
+) -> object:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+
+    class Capture:
+        reads = 0
+        released = False
+        orientation_settings: list[float] = []
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, key: int, value: float) -> bool:
+            if key == getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", 49):
+                self.orientation_settings.append(value)
+            return True
+
+        def get(self, _key: int) -> float:
+            return 0.0
+
+        def read(self) -> tuple[bool, object]:
+            self.reads += 1
+            return (False, None) if self.reads in fail_reads else (True, frame)
+
+        def release(self) -> None:
+            self.released = True
+
+    capture = Capture()
+
+    class Proxy:
+        def __getattr__(self, name: str) -> object:
+            return getattr(cv2, name)
+
+        def VideoCapture(self, _path: str) -> object:
+            return capture
+
+    monkeypatch.setattr(extractor, "_import_preview_dependencies", lambda: (Proxy(), np))
+    return capture
+
+
+def test_preview_metadata_references_unannotated_samples_and_retains_green_roi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    video = tmp_path / "原始 视频.mp4"
+    video.write_bytes(b"video")
+    output = tmp_path / "run" / "预览.png"
+    original = np.full((80, 120, 3), 90, dtype=np.uint8)
+    capture = _stub_preview_capture(monkeypatch, original, fail_reads=(2,))
+    exclusions = ((0.25, 0.5, 0.25, 0.25),)
+
+    result = extractor.create_roi_preview(
+        video, output, roi=(0.1, 0.2, 0.8, 0.7), exclude_regions=exclusions,
+        sample_count=3, thumbnail_width=120,
+        video_info={"width": 120, "height": 80, "duration": 10},
+    )
+
+    metadata_path = output.with_suffix(".json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert metadata["version"] == 1
+    assert metadata["video_path"] == str(video.resolve())
+    assert metadata["roi"] == [0.1, 0.2, 0.8, 0.7]
+    assert metadata["exclude_regions"] == [[0.25, 0.5, 0.25, 0.25]]
+    assert [sample["status"] for sample in metadata["samples"]] == ["ok", "read_error", "ok"]
+    assert [sample["time"] for sample in metadata["samples"]] == pytest.approx([0.5, 5, 9.5])
+    for sample in metadata["samples"]:
+        if sample["status"] != "ok":
+            continue
+        sample_path = Path(sample["image_path"])
+        assert sample_path.is_absolute() and sample_path.is_file()
+        assert sample_path.parent == output.parent / "预览_frames"
+        assert sample_path != output
+        assert (sample["frame_width"], sample["frame_height"]) == (120, 80)
+        unannotated = cv2.imdecode(np.fromfile(sample_path, np.uint8), cv2.IMREAD_COLOR)
+        np.testing.assert_array_equal(unannotated, original)
+    montage = cv2.imdecode(np.fromfile(output, np.uint8), cv2.IMREAD_COLOR)
+    np.testing.assert_array_equal(montage[8 + 50, 8 + 40], [58, 58, 147])
+    np.testing.assert_array_equal(montage[8 + 60, 8 + 12], [40, 220, 80])
+    assert result["metadata_path"] == str(metadata_path)
+    assert result["sample_count"] == 2
+    assert capture.released
+    assert np.all(original == 90)
+
+
+@pytest.mark.parametrize("rotation,shape", [(90, (40, 60)), (270, (40, 60)), (180, (40, 60)), (90, (40, 40))])
+def test_preview_samples_are_in_display_orientation_even_for_square_or_180_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotation: int, shape: tuple[int, int],
+) -> None:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    video = tmp_path / "rotated.mp4"
+    video.write_bytes(b"video")
+    frame = np.zeros((*shape, 3), dtype=np.uint8)
+    frame[: shape[0] // 2, : shape[1] // 2] = (0, 0, 255)
+    capture = _stub_preview_capture(monkeypatch, frame)
+    rotate_code = {
+        90: cv2.ROTATE_90_COUNTERCLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_CLOCKWISE,
+    }[rotation]
+    expected = cv2.rotate(frame, rotate_code)
+    height, width = expected.shape[:2]
+
+    result = extractor.create_roi_preview(
+        video, tmp_path / "preview.jpg", sample_count=1, thumbnail_width=64,
+        roi=(0, 0, 1, 1), exclude_regions=((0, 0, 0.5, 0.5),),
+        video_info={
+            "width": shape[1], "height": shape[0], "display_width": width,
+            "display_height": height, "rotation": rotation, "duration": 1,
+        },
+    )
+
+    sample = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))["samples"][0]
+    assert (sample["frame_width"], sample["frame_height"]) == (width, height)
+    image = cv2.imdecode(np.fromfile(sample["image_path"], np.uint8), cv2.IMREAD_COLOR)
+    # Compare interiors to avoid JPEG ringing around quadrant boundaries.
+    for y in (height // 4, 3 * height // 4):
+        for x in (width // 4, 3 * width // 4):
+            np.testing.assert_allclose(image[y, x].astype(float), expected[y, x], atol=4)
+    assert capture.orientation_settings == [0]
+
+
+def test_preview_unannotated_samples_keep_aspect_ratio_and_limit_width(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    video = tmp_path / "large.mp4"
+    video.write_bytes(b"video")
+    original = np.full((900, 1600, 3), 110, dtype=np.uint8)
+    _stub_preview_capture(monkeypatch, original)
+
+    result = extractor.create_roi_preview(
+        video, tmp_path / "preview.jpg", sample_count=1, thumbnail_width=64,
+        video_info={"width": 1600, "height": 900, "duration": 1},
+    )
+
+    metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+    sample = metadata["samples"][0]
+    image = cv2.imdecode(np.fromfile(sample["image_path"], np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape == (720, 1280, 3)
+    assert (sample["frame_width"], sample["frame_height"]) == (1600, 900)
+    assert metadata["exclude_regions"] == []
+    assert metadata["roi"] == [0.0, 0.6, 1.0, 0.4]
+    assert np.all(image == 110)
+
+
+def test_preview_metadata_publish_failure_keeps_previous_json_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import utils
+
+    np = pytest.importorskip("numpy")
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    output = tmp_path / "preview.jpg"
+    metadata_path = output.with_suffix(".json")
+    metadata_path.write_text('{"version": 1, "previous": true}', encoding="utf-8")
+    before = metadata_path.read_bytes()
+    _stub_preview_capture(monkeypatch, np.zeros((40, 60, 3), dtype=np.uint8))
+
+    def fail_replace(_source: object, destination: object) -> None:
+        assert Path(destination) == metadata_path
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(utils.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        extractor.create_roi_preview(
+            video, output, sample_count=1, thumbnail_width=64,
+            video_info={"width": 60, "height": 40, "duration": 1},
+        )
+
+    assert metadata_path.read_bytes() == before
+    assert not list(tmp_path.glob(".preview.json.*.tmp"))
+
+
+def test_odd_and_single_pixel_crops_preserve_exact_pixel_bounds() -> None:
+    assert extractor.build_filter_chain({"x": 1, "y": 3, "width": 3, "height": 5}) == (
+        "setpts=PTS-STARTPTS,crop=3:5:1:3:exact=1,fps=4"
+    )
+    assert "crop=1:1:6:4:exact=1" in extractor.build_filter_chain(
+        {"x": 6, "y": 4, "width": 1, "height": 1}
+    )

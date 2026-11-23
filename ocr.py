@@ -14,9 +14,23 @@ import math
 import os
 from fractions import Fraction
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 
+from utils import normalize_match_text
+from regions import (
+    box_exclusion_overlap,
+    exclusion_rectangles,
+    mask_excluded_regions,
+    normalize_exclude_regions,
+)
+
+
+EXCLUSION_FILTER_VERSION = 1
+VISUAL_LINE_VERSION = 3
+SUBTITLE_FILTER_VERSION = 2
+DEFAULT_EXCLUSION_OVERLAP_THRESHOLD = 0.05
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
 DEFAULT_WORKERS = 4
 DEFAULT_ORT_THREADS = 1
@@ -394,8 +408,20 @@ def _same_visual_line(
     minimum_height = min(geometry["height"], line["height"])
     overlap_ratio = overlap / minimum_height if minimum_height > 0 else 0.0
     center_distance = abs(geometry["y_center"] - line["y_center"])
-    center_limit = tolerance * max(geometry["height"], line["height"])
-    return overlap_ratio >= 0.30 or center_distance <= center_limit, center_distance
+    maximum_height = max(geometry["height"], line["height"])
+    height_ratio = minimum_height / maximum_height
+    horizontal_gap = max(
+        0.0,
+        geometry["x_min"] - line["x_max"],
+        line["x_min"] - geometry["x_max"],
+    )
+    # A nearby instrument label may overlap the subtitle vertically while using
+    # a much smaller font. Separate distant columns and labels before joining.
+    if height_ratio < 0.55 or horizontal_gap > 2.5 * minimum_height:
+        return False, center_distance
+    center_limit = tolerance * minimum_height
+    compatible = overlap_ratio >= 0.50 and center_distance <= center_limit
+    return compatible, center_distance
 
 
 def _join_fragments(texts: Sequence[str], separator: str | None) -> str:
@@ -591,9 +617,39 @@ def select_active_row(
         width = max(1.0, float(line.get("width", 0.0)))
         confidence = max(0.0, float(line.get("confidence", 0.0)))
         text_length = len(str(line.get("text", "")))
-        return overlap, width * (0.5 + confidence / 2), confidence, text_length
+        height = max(1.0, float(line.get("height", 1.0)))
+        return overlap, width * height * (0.5 + confidence / 2), confidence, text_length
 
     return max(ordered, key=score)
+
+
+def _sparse_ascii_artifact_ratio(
+    item: Mapping[str, Any],
+    peers: Sequence[Mapping[str, Any]],
+) -> float | None:
+    """判断伴生碎片是否为背景纹理误检出的超宽稀疏 ASCII 噪点，若是则返回单字宽高比。"""
+
+    compact = "".join(str(item.get("text", "")).split())
+    if not compact or not compact.isascii() or len(compact) > 6:
+        return None
+    geometry = _box_geometry(item.get("box"))
+    if geometry is None or geometry["height"] <= 0:
+        return None
+    ratio = (geometry["width"] / len(compact)) / geometry["height"]
+    if ratio <= 1.25:
+        return None
+    # 仅在同帧存在正常字符密度的伴生框时过滤，避免误伤单独出现的短英文歌词
+    for peer in peers:
+        if peer is item:
+            continue
+        peer_compact = "".join(str(peer.get("text", "")).split())
+        peer_geometry = _box_geometry(peer.get("box"))
+        if not peer_compact or peer_geometry is None or peer_geometry["height"] <= 0:
+            continue
+        peer_ratio = (peer_geometry["width"] / len(peer_compact)) / peer_geometry["height"]
+        if peer_ratio <= 1.15:
+            return ratio
+    return None
 
 
 def process_ocr_output(
@@ -604,20 +660,43 @@ def process_ocr_output(
     active_band: Sequence[float] | None = None,
     frame_height: float | None = None,
     line_tolerance: float = 0.65,
+    exclude_rectangles: Sequence[Sequence[float]] = (),
+    exclude_overlap_threshold: float = DEFAULT_EXCLUSION_OVERLAP_THRESHOLD,
 ) -> dict[str, Any]:
-    """Adapt, filter, visually group, and select an OCR result."""
+    """Adapt and filter individual fragments before visually grouping them."""
 
     if not 0 <= confidence_threshold <= 1:
         raise ValueError("confidence_threshold must be between 0 and 1")
+    if not math.isfinite(exclude_overlap_threshold) or not 0 < exclude_overlap_threshold <= 1:
+        raise ValueError("exclude_overlap_threshold must be finite and in (0, 1]")
     raw_items = adapt_rapidocr_result(result)
-    items = [
-        item for item in raw_items if item["confidence"] >= confidence_threshold
-    ]
-    rejected_items = [
-        {"item": item, "reason": "low_confidence"}
-        for item in raw_items
-        if item["confidence"] < confidence_threshold
-    ]
+    candidate_items = []
+    rejected_items = []
+    for item in raw_items:
+        if item["confidence"] < confidence_threshold:
+            rejected_items.append({"item": item, "reason": "low_confidence"})
+            continue
+        overlap = box_exclusion_overlap(item["box"], exclude_rectangles) if exclude_rectangles else 0.0
+        if overlap >= exclude_overlap_threshold:
+            rejected_items.append({
+                "item": item, "reason": "excluded_region", "overlap_ratio": overlap,
+                "overlap_threshold": exclude_overlap_threshold,
+            })
+            continue
+        candidate_items.append(item)
+
+    items = []
+    for item in candidate_items:
+        char_width_ratio = _sparse_ascii_artifact_ratio(item, candidate_items)
+        if char_width_ratio is not None:
+            rejected_items.append({
+                "item": item,
+                "reason": "sparse_ascii_artifact",
+                "char_width_ratio": round(char_width_ratio, 4),
+            })
+            continue
+        items.append(item)
+
     visual_lines = group_visual_lines(items, line_tolerance=line_tolerance)
     selected = select_active_row(
         visual_lines,
@@ -627,7 +706,7 @@ def process_ocr_output(
     )
     if selected is not None:
         status = "ok"
-    elif raw_items and not items:
+    elif raw_items and all(item["reason"] == "low_confidence" for item in rejected_items):
         status = "low_confidence"
     else:
         status = "empty"
@@ -646,9 +725,127 @@ def process_ocr_output(
     }
 
 
+
+def refine_subtitle_frames(
+    frames: Sequence[Mapping[str, Any]],
+    *,
+    active_row: str = "auto",
+) -> list[dict[str, Any]]:
+    """Use well-supported subtitle rows to reject background text in pauses.
+
+    Only automatic row selection learns a track. Insufficient evidence and
+    geometry-free input retain their original behavior. Raw OCR observations
+    remain available; changed selections carry an explicit diagnostic reason.
+    """
+
+    results = [dict(frame) for frame in frames]
+    if active_row != "auto":
+        return results
+
+    tracks: list[dict[str, Any]] = []
+    for frame_index, frame in enumerate(frames):
+        for line in frame.get("visual_lines") or ():
+            if not isinstance(line, Mapping) or not line.get("geometry_available"):
+                continue
+            text = normalize_match_text(line.get("text", ""))
+            confidence = _confidence(line.get("confidence", 0.0))
+            if len(text) < 2 or confidence < 0.75:
+                continue
+            height = max(1.0, float(line["height"]))
+            center = float(line["y_center"])
+            compatible = [
+                track for track in tracks
+                if min(height, track["height"]) / max(height, track["height"]) >= 0.60
+                and abs(center - track["center"])
+                    <= 0.45 * min(height, track["height"])
+            ]
+            if compatible:
+                track = min(compatible, key=lambda item: abs(center - item["center"]))
+            else:
+                track = {"heights": [], "centers": [], "frames": set(), "texts": set(),
+                         "weight": 0.0, "height": height, "center": center,
+                         "selected_frames": set(), "selected_texts": set()}
+                tracks.append(track)
+            track["heights"].append(height)
+            track["centers"].append(center)
+            count = len(track["heights"])
+            track["height"] += (height - track["height"]) / count
+            track["center"] += (center - track["center"]) / count
+            track["frames"].add(frame_index)
+            track["texts"].add(text)
+            track["weight"] += min(len(text), 24) * confidence * math.sqrt(height)
+            selected = frame.get("selected_line")
+            if isinstance(selected, Mapping) and selected.get("box") == line.get("box"):
+                track["selected_frames"].add(frame_index)
+                track["selected_texts"].add(text)
+
+    minimum_support = max(6, math.ceil(len(frames) * 0.10))
+    supported = [
+        track for track in tracks
+        if len(track["selected_frames"]) >= minimum_support
+        and len(track["selected_texts"]) >= 3
+    ]
+    if not supported:
+        return results
+    primary = max(supported, key=lambda track: track["weight"])
+    # Other clips may use a different font size or position. Keep independently
+    # supported selections instead of forcing the whole video into one band.
+    trusted = [
+        (median(track["centers"]), median(track["heights"]))
+        for track in tracks
+        if track is primary or (
+            len(track["selected_frames"]) >= 6 and len(track["selected_texts"]) >= 3
+        )
+    ]
+
+    def on_track(line: Mapping[str, Any]) -> bool:
+        if not line.get("geometry_available"):
+            return False
+        height = max(1.0, float(line["height"]))
+        center = float(line["y_center"])
+        return any(
+            min(height, track_height) / max(height, track_height) >= 0.55
+            and abs(center - track_center) <= 0.55 * max(height, track_height)
+            for track_center, track_height in trusted
+        )
+
+    for frame in results:
+        lines = frame.get("visual_lines")
+        selected = frame.get("selected_line")
+        if not isinstance(lines, Sequence) or not isinstance(selected, Mapping):
+            continue
+        if not selected.get("geometry_available") or on_track(selected):
+            continue
+        eligible = [line for line in lines if isinstance(line, Mapping) and on_track(line)]
+        replacement = select_active_row(eligible) if eligible else None
+        # A clear lyric may appear only once at a new position or font size.
+        # Track evidence can reject isolated glyphs, but cannot justify deleting
+        # an accepted phrase outside the main band. Confidence was already
+        # checked against the user-selected OCR threshold.
+        if (
+            replacement is None
+            and len(normalize_match_text(selected.get("text", ""))) >= 2
+        ):
+            continue
+        frame["subtitle_filter"] = {
+            "reason": "outside_subtitle_track",
+            "original_line": dict(selected),
+            "version": SUBTITLE_FILTER_VERSION,
+        }
+        frame.update({
+            "selected_line": replacement,
+            "box": replacement["box"] if replacement else None,
+            "selected_box": replacement["box"] if replacement else None,
+            "text": replacement["text"] if replacement else "",
+            "confidence": float(replacement["confidence"]) if replacement else 0.0,
+            "status": "ok" if replacement else "empty",
+        })
+    return results
+
+
 def _invoke_engine(
     engine: Any,
-    image_path: str,
+    image_path: Any,
     *,
     text_score: float | None = None,
 ) -> Any:
@@ -757,6 +954,8 @@ def ocr_frame(
     frame_height: float | None = None,
     line_tolerance: float = 0.65,
     raise_on_error: bool = False,
+    exclude_regions: Sequence[Sequence[float]] = (),
+    resolved_roi: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """OCR one frame and always return a JSON-safe dictionary by default."""
 
@@ -767,13 +966,27 @@ def ocr_frame(
         path = Path(spec["path"])
         if not path.is_file():
             raise FileNotFoundError(f"Frame path does not exist or is not a file: {path}")
+        exclusions = normalize_exclude_regions(exclude_regions)
+        effective_text_score = _resolve_text_score(engine_kwargs, text_score)
+        image_input: Any = spec["path"]
+        exclude_rectangles = ()
+        if exclusions:
+            import cv2
+            import numpy as np
+
+            image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f"Cannot decode OCR frame: {path}")
+            exclude_rectangles = exclusion_rectangles(
+                image.shape[1], image.shape[0], exclusions, resolved_roi
+            )
+            image_input = mask_excluded_regions(image, exclusions, resolved_roi)
         active_engine = engine if engine is not None else create_ocr_engine(
             engine_kwargs, ort_threads=ort_threads
         )
-        effective_text_score = _resolve_text_score(engine_kwargs, text_score)
         raw_result = _invoke_engine(
             active_engine,
-            spec["path"],
+            image_input,
             text_score=effective_text_score,
         )
         processed = process_ocr_output(
@@ -783,6 +996,7 @@ def ocr_frame(
             active_band=active_band,
             frame_height=frame_height,
             line_tolerance=line_tolerance,
+            exclude_rectangles=exclude_rectangles,
         )
         return {"frame": spec["frame"], "path": spec["path"], "time": spec["time"], **processed}
     except Exception as exc:
@@ -799,6 +1013,8 @@ def _worker_task(
     frame_height: float | None,
     line_tolerance: float,
     text_score: float | None,
+    exclude_regions: Sequence[Sequence[float]],
+    resolved_roi: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     if _WORKER_ENGINE is None:
         return _error_result(spec, OCREngineError("OCR worker engine was not initialized"), "init")
@@ -811,6 +1027,8 @@ def _worker_task(
         active_band=active_band,
         frame_height=frame_height,
         line_tolerance=line_tolerance,
+        exclude_regions=exclude_regions,
+        resolved_roi=resolved_roi,
     )
 
 
@@ -830,9 +1048,12 @@ def ocr_all_frames(
     fail_fast: bool = False,
     progress_callback: Callable[[int, int, Mapping[str, Any]], None] | None = None,
     cancellation_callback: Callable[[], None] | None = None,
+    exclude_regions: Sequence[Sequence[float]] = (),
+    resolved_roi: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """OCR frames in order, recording individual failures instead of aborting."""
 
+    exclusions = normalize_exclude_regions(exclude_regions)
     if workers < 1:
         raise ValueError("workers must be at least one")
     if ort_threads < 1:
@@ -863,6 +1084,8 @@ def ocr_all_frames(
                 active_band=active_band,
                 frame_height=frame_height,
                 line_tolerance=line_tolerance,
+                exclude_regions=exclusions,
+                resolved_roi=resolved_roi,
             )
             if fail_fast and result["status"] == "error":
                 raise OCRFrameError(
@@ -897,6 +1120,8 @@ def ocr_all_frames(
                     frame_height,
                     line_tolerance,
                     text_score,
+                    exclusions,
+                    resolved_roi,
                 )
             )
         for index, (spec, future) in enumerate(zip(specs, futures), start=1):
@@ -950,6 +1175,8 @@ def failed_frames(results: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 __all__ = [
+    "DEFAULT_EXCLUSION_OVERLAP_THRESHOLD",
+    "EXCLUSION_FILTER_VERSION",
     "DEFAULT_CONFIDENCE_THRESHOLD",
     "DEFAULT_ORT_THREADS",
     "DEFAULT_WORKERS",

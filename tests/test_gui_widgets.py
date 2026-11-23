@@ -6,10 +6,23 @@ import re
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QApplication,
+    QDoubleSpinBox,
+    QLabel,
+    QScrollArea,
+    QSpinBox,
+    QStyle,
+    QStyleFactory,
+    QStyleOptionSlider,
+    QStyleOptionSpinBox,
+    QWidget,
+)
 
-from video2lrc_ui.theme import APP_STYLESHEET, apply_theme
+from video2lrc_ui.theme import APP_STYLESHEET, COLORS, apply_theme
 from video2lrc_ui.widgets import (
     AspectPreviewLabel,
     CollapsibleSection,
@@ -149,3 +162,103 @@ def test_status_banner_rejects_unknown_status(app: QApplication) -> None:
     banner = StatusBanner()
     with pytest.raises(ValueError, match="Unsupported status"):
         banner.set_status("未知", "pending")
+
+
+@pytest.fixture(params=QStyleFactory.keys())
+def themed_style(app: QApplication, request: pytest.FixtureRequest):
+    original_style = app.style().objectName() or "Fusion"
+    app.setStyle(request.param)
+    apply_theme(app)
+    try:
+        yield request.param
+    finally:
+        app.setStyle(original_style)
+        apply_theme(app)
+
+
+@pytest.mark.parametrize("box_type", [QSpinBox, QDoubleSpinBox])
+@pytest.mark.parametrize("height", [34, 44])
+def test_spin_arrows_receive_mouse_clicks_without_line_edit_overlap(
+    app: QApplication, themed_style: str, box_type: type, height: int,
+) -> None:
+    box = box_type()
+    box.setRange(0, 100)
+    box.setValue(40)
+    box.resize(220, height)
+    box.show()
+    app.processEvents()
+    try:
+        for control, expected in (
+            (QStyle.SubControl.SC_SpinBoxUp, 41),
+            (QStyle.SubControl.SC_SpinBoxDown, 40),
+        ):
+            option = QStyleOptionSpinBox()
+            box.initStyleOption(option)
+            rect = box.style().subControlRect(
+                QStyle.ComplexControl.CC_SpinBox, option, control, box,
+            )
+            assert rect.isValid()
+            # Deliver to the widget under the pointer, as Qt does for real clicks.
+            # Sending directly to the spin box would bypass an overlapping line edit.
+            receiver = box.childAt(rect.center()) or box
+            QTest.mouseClick(
+                receiver, Qt.MouseButton.LeftButton,
+                pos=receiver.mapFrom(box, rect.center()),
+            )
+            assert box.value() == pytest.approx(expected), (
+                themed_style, box_type.__name__, control, type(receiver).__name__,
+            )
+            assert not rect.intersects(box.lineEdit().geometry())
+    finally:
+        box.close()
+
+
+@pytest.mark.parametrize("orientation", [Qt.Orientation.Vertical, Qt.Orientation.Horizontal])
+def test_scrollbar_track_handle_and_both_edges_remain_visible(
+    app: QApplication, themed_style: str, orientation: Qt.Orientation,
+) -> None:
+    area = QScrollArea()
+    content = QWidget()
+    content.setFixedSize(1000, 1000)
+    area.setWidget(content)
+    area.resize(240, 180)
+    area.show()
+    app.processEvents()
+    try:
+        bar = (area.verticalScrollBar() if orientation == Qt.Orientation.Vertical
+               else area.horizontalScrollBar())
+        assert bar.isVisible() and bar.maximum() > 0
+        option = QStyleOptionSlider()
+        bar.initStyleOption(option)
+        handle = bar.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option,
+            QStyle.SubControl.SC_ScrollBarSlider, bar,
+        )
+        track = bar.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option,
+            QStyle.SubControl.SC_ScrollBarAddPage, bar,
+        )
+        image = bar.grab().toImage()
+        assert handle.isValid() and track.isValid()
+        def color_at(point: QPoint) -> QColor:
+            ratio = image.devicePixelRatio()
+            return image.pixelColor(int((point.x() + 0.5) * ratio),
+                                    int((point.y() + 0.5) * ratio))
+
+        assert color_at(handle.center()) == QColor(COLORS["scrollbar_handle"])
+        assert color_at(track.center()) == QColor(COLORS["scrollbar_track"])
+        if orientation == Qt.Orientation.Vertical:
+            edge_points = [QPoint(0, track.center().y()),
+                           QPoint(bar.width() - 1, track.center().y())]
+        else:
+            edge_points = [QPoint(track.center().x(), 0),
+                           QPoint(track.center().x(), bar.height() - 1)]
+        assert all(color_at(point) == QColor(COLORS["border_strong"])
+                   for point in edge_points)
+        before = bar.value()
+        receiver = bar.childAt(track.center()) or bar
+        QTest.mouseClick(receiver, Qt.MouseButton.LeftButton,
+                         pos=receiver.mapFrom(bar, track.center()))
+        assert bar.value() > before
+    finally:
+        area.close()

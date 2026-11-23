@@ -585,3 +585,184 @@ def test_non_resume_run_directories_are_reserved_atomically(tmp_path: Path) -> N
     second = pipeline._reserve_run_dir(tmp_path, "abc123", resume=False)
     assert first != second
     assert first.is_dir() and second.is_dir()
+
+
+def test_mask_changes_invalidate_ocr_and_downstream_but_reuse_extracted_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "song.mp4"
+    video.write_bytes(b"video")
+    calls = {"extract": 0, "ocr": 0, "detector": 0}
+    observed_ocr_options: list[dict[str, object]] = []
+    monkeypatch.setattr(pipeline, "ensure_media_tools", lambda **_: {"ffmpeg": {}, "ffprobe": {}})
+    monkeypatch.setattr(
+        pipeline, "probe_video",
+        lambda *_args, **_kwargs: {
+            "width": 200, "height": 100, "display_width": 200, "display_height": 100,
+            "rotation": 0, "duration": 1, "start_time": 0,
+        },
+    )
+    versions = {"rapidocr": "test", "onnxruntime": "test"}
+    monkeypatch.setattr(pipeline, "_dependency_versions", lambda _names: versions)
+
+    def fake_extract(_video: Path, frames_dir: Path, **_kwargs: object) -> dict[str, object]:
+        calls["extract"] += 1
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for index in range(3):
+            frame = frames_dir / f"{index + 1:06d}.png"
+            frame.write_bytes(b"unmodified cached frame")
+            entries.append({"frame": frame.name, "path": str(frame), "time": index / 4})
+        return {"frame_index": entries}
+
+    def fake_ocr(frames: list[dict[str, object]], **kwargs: object) -> list[dict[str, object]]:
+        calls["ocr"] += 1
+        observed_ocr_options.append(kwargs)
+        assert kwargs["resolved_roi"]["pixels"] == {"x": 50, "y": 40, "width": 100, "height": 40}
+        text = "歌词" if kwargs["exclude_regions"] else "歌手名歌词"
+        return [{**frame, "text": text, "confidence": 0.99, "status": "ok"} for frame in frames]
+
+    detect = pipeline.detect_line_switches
+
+    def observe_detect(*args: object, **kwargs: object) -> dict[str, object]:
+        calls["detector"] += 1
+        return detect(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "extract_frames", create_autospec(pipeline.extract_frames, side_effect=fake_extract))
+    monkeypatch.setattr(pipeline, "ocr_all_frames", create_autospec(pipeline.ocr_all_frames, side_effect=fake_ocr))
+    monkeypatch.setattr(pipeline, "detect_line_switches", observe_detect)
+    common = {
+        "video_path": video, "output_path": tmp_path / "song.lrc", "work_root": tmp_path / "cache",
+        "workers": 1, "keep_workdir": True, "force": True, "roi": (0.25, 0.4, 0.5, 0.4),
+    }
+
+    def run(regions: object, *, resume: bool = True) -> tuple[dict[str, object], dict[str, object]]:
+        result = pipeline.run_pipeline(pipeline.PipelineOptions(**common, resume=resume, exclude_regions=regions))
+        assert result["status"] == "complete"
+        manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+        return result, manifest
+
+    first, baseline = run((), resume=False)
+    assert calls == {"extract": 1, "ocr": 1, "detector": 1}
+    assert "歌手名歌词" in Path(first["output_path"]).read_text(encoding="utf-8")
+    assert baseline["stages"]["ocr"]["key"] == pipeline._stable_hash({
+        "extract": baseline["stages"]["extract"]["key"], "versions": versions,
+        "confidence_threshold": 0.5, "engine_kwargs": {"Global.text_score": 0.1},
+        "active_row": "auto", "adapter_version": pipeline.DATA_FORMAT_VERSION,
+        "visual_line_version": pipeline.VISUAL_LINE_VERSION,
+    })
+    frame_path = Path(first["run_dir"]) / "frames" / "000001.png"
+    cached_bytes = frame_path.read_bytes()
+
+    masked, changed = run(((0.25, 0.5, 0.1, 0.1),))
+    assert calls == {"extract": 1, "ocr": 2, "detector": 2}
+    assert changed["stages"]["extract"]["reused"] is True
+    assert observed_ocr_options[-1]["exclude_regions"] == ((0.25, 0.5, 0.1, 0.1),)
+    assert Path(masked["output_path"]).read_text(encoding="utf-8") == "[00:00.00]歌词\n"
+    for stage in ("ocr", "detector", "writer"):
+        assert baseline["stages"][stage]["key"] != changed["stages"][stage]["key"]
+    assert baseline["stages"]["extract"]["key"] == changed["stages"]["extract"]["key"]
+
+    _, identical = run([[0.25, 0.5, 0.1, 0.1]])
+    assert calls == {"extract": 1, "ocr": 2, "detector": 2}
+    assert identical["stages"]["detector"]["reused"] is True
+
+    # Simulate the previous release: its OCR key knew the mask coordinates,
+    # but had no fragment-filter version or overlap threshold.
+    current_key = identical["stages"]["ocr"]["key"]
+    legacy_key = pipeline._stable_hash({
+        "extract": identical["stages"]["extract"]["key"], "versions": versions,
+        "confidence_threshold": 0.5, "engine_kwargs": {"Global.text_score": 0.1},
+        "active_row": "auto", "adapter_version": pipeline.DATA_FORMAT_VERSION,
+        "exclude_regions": ((0.25, 0.5, 0.1, 0.1),),
+    })
+    assert legacy_key != current_key
+    identical["stages"]["ocr"]["key"] = legacy_key
+    identical["stages"]["detector"]["key"] = "previous-mask-only-detector"
+    pipeline.atomic_write_json(Path(masked["manifest_path"]), identical)
+    _, migrated = run(((0.25, 0.5, 0.1, 0.1),))
+    assert calls == {"extract": 1, "ocr": 3, "detector": 3}
+    assert migrated["stages"]["ocr"]["key"] == current_key
+    assert migrated["stages"]["extract"]["reused"] is True
+
+    _, moved = run(((0.3, 0.5, 0.1, 0.1), (0.8, 0.8, 0.1, 0.1)))
+    assert calls == {"extract": 1, "ocr": 4, "detector": 4}
+    assert moved["stages"]["ocr"]["key"] != changed["stages"]["ocr"]["key"]
+
+    restored, cleared = run(())
+    assert calls == {"extract": 1, "ocr": 5, "detector": 5}
+    assert cleared["stages"]["ocr"]["key"] == baseline["stages"]["ocr"]["key"]
+    assert "歌手名歌词" in Path(restored["output_path"]).read_text(encoding="utf-8")
+    assert frame_path.read_bytes() == cached_bytes
+
+    # Geometry changes must refresh OCR; track cleanup changes only rerun the
+    # detector using retained raw observations. Neither requires new frames.
+    monkeypatch.setattr(pipeline, "VISUAL_LINE_VERSION", pipeline.VISUAL_LINE_VERSION + 1)
+    _, geometry_changed = run(())
+    assert calls == {"extract": 1, "ocr": 6, "detector": 6}
+    assert geometry_changed["stages"]["ocr"]["key"] != cleared["stages"]["ocr"]["key"]
+    monkeypatch.setattr(pipeline, "SUBTITLE_FILTER_VERSION", pipeline.SUBTITLE_FILTER_VERSION + 1)
+    _, track_changed = run(())
+    assert calls == {"extract": 1, "ocr": 6, "detector": 7}
+    assert track_changed["stages"]["ocr"]["key"] == geometry_changed["stages"]["ocr"]["key"]
+    assert track_changed["stages"]["ocr"]["reused"] is True
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [((0, 0, float("nan"), 0.1),), ((0.9, 0, 0.2, 0.1),), ((0, 0, 0, 0.1),), ((0, 0, 1),)],
+)
+def test_invalid_masks_fail_before_video_probe_or_creating_work_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, regions: object,
+) -> None:
+    work_root = tmp_path / "cache"
+
+    def unexpected_probe(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("Invalid mask must fail before touching media tools")
+
+    monkeypatch.setattr(pipeline, "probe_video", unexpected_probe)
+    with pytest.raises(ValueError, match="exclude_regions"):
+        pipeline.run_pipeline(pipeline.PipelineOptions(
+            video_path=tmp_path / "missing.mp4", work_root=work_root, exclude_regions=regions,
+        ))
+    assert not work_root.exists()
+
+
+def test_preview_passes_exclusions_and_publishes_editable_metadata_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = tmp_path / "song.mp4"
+    video.write_bytes(b"video")
+    exclusions = ((0.1, 0.7, 0.2, 0.1),)
+    monkeypatch.setattr(pipeline, "ensure_media_tools", lambda **_: {"ffmpeg": {}, "ffprobe": {}})
+    monkeypatch.setattr(pipeline, "probe_video", lambda *_args, **_kwargs: {"width": 100, "height": 60})
+
+    def fake_preview(video_path: Path, output_path: Path, **kwargs: object) -> dict[str, object]:
+        assert kwargs["exclude_regions"] == exclusions
+        output_path.write_bytes(b"annotated montage")
+        sample_path = output_path.parent / "roi_preview_frames" / "sample_001.jpg"
+        sample_path.parent.mkdir()
+        sample_path.write_bytes(b"unannotated display frame")
+        metadata = {
+            "version": 1, "video_path": str(video_path.resolve()), "roi": [0, 0.6, 1, 0.4],
+            "exclude_regions": [list(exclusions[0])],
+            "samples": [{"status": "ok", "time": 0, "image_path": str(sample_path), "frame_width": 100, "frame_height": 60}],
+        }
+        pipeline.atomic_write_json(output_path.with_suffix(".json"), metadata)
+        return {"samples": metadata["samples"], "metadata_path": str(output_path.with_suffix(".json"))}
+
+    monkeypatch.setattr(pipeline, "create_roi_preview", create_autospec(pipeline.create_roi_preview, side_effect=fake_preview))
+    result = pipeline.run_pipeline(pipeline.PipelineOptions(
+        video_path=video, work_root=tmp_path / "cache", preview_roi=True, exclude_regions=exclusions,
+    ))
+
+    assert result["status"] == "preview_complete"
+    assert result["exclude_regions"] == [list(exclusions[0])]
+    assert Path(result["preview_metadata_path"]) == Path(result["preview_path"]).with_suffix(".json")
+    metadata = json.loads(Path(result["preview_metadata_path"]).read_text(encoding="utf-8"))
+    assert metadata["video_path"] == str(video.resolve())
+    sample = Path(metadata["samples"][0]["image_path"])
+    manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+    assert set(manifest["stages"]["preview"]["artifacts"]) == {
+        result["preview_path"], result["preview_metadata_path"], str(sample),
+    }

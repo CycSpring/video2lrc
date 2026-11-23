@@ -147,6 +147,7 @@ class JobSpec:
     resume: bool = False
     force: bool = False
     strict: bool = False
+    exclude_regions: Sequence[ROI | Sequence[float] | str] = ()
 
     def __post_init__(self) -> None:
         video_path = _path(self.video_path, "video_path", required=True)
@@ -161,6 +162,14 @@ class JobSpec:
         roi = self.roi
         if roi is not None and not isinstance(roi, ROI):
             roi = ROI.parse(roi)
+
+        try:
+            exclude_regions = tuple(
+                region if isinstance(region, ROI) else ROI.parse(region)
+                for region in self.exclude_regions
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid ignore region: {exc}") from exc
 
         crop_bottom_ratio = self.crop_bottom_ratio
         if crop_bottom_ratio is not None:
@@ -212,6 +221,7 @@ class JobSpec:
         object.__setattr__(self, "fps", fps)
         object.__setattr__(self, "workers", workers)
         object.__setattr__(self, "roi", roi)
+        object.__setattr__(self, "exclude_regions", exclude_regions)
         object.__setattr__(self, "crop_bottom_ratio", crop_bottom_ratio)
         object.__setattr__(self, "offset_ms", offset_ms)
         object.__setattr__(self, "confidence_threshold", confidence)
@@ -251,6 +261,9 @@ class JobSpec:
             args.extend(("--roi", self.roi.to_cli_value()))
         elif self.crop_bottom_ratio is not None:
             args.extend(("--crop-bottom-ratio", _format_number(self.crop_bottom_ratio)))
+        for region in self.exclude_regions:
+            assert isinstance(region, ROI)
+            args.extend(("--exclude-region", region.to_cli_value()))
         args.extend(("--style", self.style))
         args.extend(("--active-row", self.active_row))
         args.extend(("--offset-ms", str(self.offset_ms)))

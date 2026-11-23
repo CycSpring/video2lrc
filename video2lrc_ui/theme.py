@@ -17,6 +17,9 @@ COLORS = {
     "surface_muted": "#EEF1F3",
     "border": "#C7CED4",
     "border_strong": "#98A4AE",
+    "scrollbar_track": "#E3E8EC",
+    "scrollbar_handle": "#657887",
+    "scrollbar_hover": "#465D6E",
     "text": "#1F2933",
     "text_muted": "#52606D",
     "disabled": "#8A969F",
@@ -58,6 +61,57 @@ QScrollArea#settingsScroll, QWidget#settingsPanel {{
     background-color: {COLORS['surface']};
 }}
 
+QScrollBar:vertical {{
+    width: 16px;
+    margin: 0;
+    border: 1px solid {COLORS['border_strong']};
+    background-color: {COLORS['scrollbar_track']};
+}}
+
+QScrollBar:horizontal {{
+    height: 16px;
+    margin: 0;
+    border: 1px solid {COLORS['border_strong']};
+    background-color: {COLORS['scrollbar_track']};
+}}
+
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
+    border: 1px solid {COLORS['scrollbar_track']};
+    border-radius: 4px;
+    background-color: {COLORS['scrollbar_handle']};
+}}
+
+QScrollBar::handle:vertical {{
+    min-height: 28px;
+}}
+
+QScrollBar::handle:horizontal {{
+    min-width: 28px;
+}}
+
+QScrollBar::handle:hover, QScrollBar::handle:pressed {{
+    background-color: {COLORS['scrollbar_hover']};
+}}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0;
+    border: 0;
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0;
+    border: 0;
+}}
+
+QScrollBar::add-page, QScrollBar::sub-page {{
+    background-color: transparent;
+}}
+
+QAbstractScrollArea::corner {{
+    border: 1px solid {COLORS['border_strong']};
+    background-color: {COLORS['scrollbar_track']};
+}}
+
 QTabWidget::pane {{
     border: 1px solid {COLORS['border']};
     background-color: {COLORS['surface']};
@@ -96,6 +150,67 @@ QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
 
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     min-height: 22px;
+}}
+
+/* Keep the editor clear of both arrow buttons, including on Windows 11. */
+QSpinBox, QDoubleSpinBox {{
+    padding-right: 32px;
+}}
+
+QComboBox {{
+    padding-right: 36px;
+}}
+
+/* Paint the complete button surfaces and borders instead of mixing native
+   Windows bevels with the flat input frame. */
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 22px;
+    height: 22px;
+    right: 3px;
+    border: 1px solid {COLORS['border_strong']};
+    border-radius: 3px;
+    background-color: {COLORS['surface_muted']};
+}}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    right: 29px;
+}}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url(:/qt-project.org/styles/commonstyle/images/arrow-up-32.png);
+    width: 12px;
+    height: 12px;
+}}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QComboBox::down-arrow {{
+    image: url(:/qt-project.org/styles/commonstyle/images/arrow-down-32.png);
+    width: 12px;
+    height: 12px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover,
+QComboBox::drop-down:hover {{
+    border-color: {COLORS['primary']};
+    background-color: {COLORS['info_bg']};
+}}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed,
+QComboBox::drop-down:pressed {{
+    border-color: {COLORS['primary']};
+    background-color: #E0E5E8;
+}}
+
+QSpinBox::up-button:disabled, QSpinBox::down-button:disabled,
+QDoubleSpinBox::up-button:disabled, QDoubleSpinBox::down-button:disabled,
+QComboBox::drop-down:disabled {{
+    border-color: {COLORS['border']};
+    background-color: {COLORS['surface_muted']};
 }}
 
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,

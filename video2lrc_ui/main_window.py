@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Slot
+from PySide6.QtCore import QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import (
     QCloseEvent,
+    QColor,
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
     QFont,
     QGuiApplication,
+    QPainter,
+    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -57,6 +63,7 @@ from config import (
 
 from .models import ROI, JobSpec
 from .process_runner import ACTIVE_STATES, ProcessRunner, RunnerState
+from .region_editor import IgnoreRegionsDialog
 from .widgets import AspectPreviewLabel, CollapsibleSection, PathField, StatusBanner
 
 
@@ -140,12 +147,20 @@ class MainWindow(QMainWindow):
         self._runner = ProcessRunner(self)
         self._current_mode: str | None = None
         self._current_result: dict[str, Any] | None = None
+        self._current_job_spec: JobSpec | None = None
+        self._completed_job_spec: JobSpec | None = None
+        self._current_video_fingerprint: tuple[int, int, int, int] | None = None
+        self._completed_video_fingerprint: tuple[int, int, int, int] | None = None
+        self._last_video_fingerprint: tuple[int, int, int, int] | None = None
         self._output_path: Path | None = None
         self._review_path: Path | None = None
         self._run_dir: Path | None = None
         self._close_after_finish = False
         self._restoring = False
         self._last_video_path: Path | None = None
+        self._exclude_regions: tuple[ROI, ...] = ()
+        self._preview_samples: list[dict[str, Any]] = []
+        self._edit_after_preview = False
 
         self._build_ui()
         self._connect_signals()
@@ -323,6 +338,19 @@ class MainWindow(QMainWindow):
         self.preview_button.setToolTip("生成开头、中段和结尾的字幕区域拼图")
         self.preview_button.setAccessibleName("预览字幕区域")
         layout.addWidget(self.preview_button)
+        ignore_row = QHBoxLayout()
+        self.ignore_regions_button = QPushButton("设置忽略区…", panel)
+        self.ignore_regions_button.setAccessibleName("设置忽略区域")
+        self.ignore_regions_button.setToolTip("在视频画面上框住封面、歌手名或水印，识别时跳过这些位置")
+        self.clear_ignore_regions_button = QPushButton("清空", panel)
+        self.clear_ignore_regions_button.setAccessibleName("清空忽略区域")
+        self.clear_ignore_regions_button.setToolTip("清空当前视频的全部忽略区域")
+        ignore_row.addWidget(self.ignore_regions_button, 1)
+        ignore_row.addWidget(self.clear_ignore_regions_button)
+        layout.addLayout(ignore_row)
+        self.ignore_regions_summary = QLabel("忽略区：未设置", panel)
+        self.ignore_regions_summary.setWordWrap(True)
+        layout.addWidget(self.ignore_regions_summary)
 
         layout.addWidget(_section_label("基础参数"))
         basic = _form()
@@ -546,9 +574,11 @@ class MainWindow(QMainWindow):
         self.output_field.pathChanged.connect(self._validate_form)
         self.roi_mode.currentIndexChanged.connect(self._update_roi_mode)
         self.bottom_ratio.valueChanged.connect(self._validate_form)
+        self.bottom_ratio.valueChanged.connect(self._refresh_region_preview)
         self.active_row.currentIndexChanged.connect(self._validate_form)
         for spin in self.roi_spins.values():
             spin.valueChanged.connect(self._validate_form)
+            spin.valueChanged.connect(self._refresh_region_preview)
         for widget in (
             self.fps,
             self.workers,
@@ -564,9 +594,14 @@ class MainWindow(QMainWindow):
                 widget, "currentIndexChanged"
             )
             signal.connect(self._validate_form)
-        self.force_check.toggled.connect(self._validate_form)
+        for checkbox in (
+            self.resume_check, self.keep_workdir_check, self.force_check, self.strict_check,
+        ):
+            checkbox.toggled.connect(self._validate_form)
 
         self.preview_button.clicked.connect(self._start_preview)
+        self.ignore_regions_button.clicked.connect(self._edit_ignore_regions)
+        self.clear_ignore_regions_button.clicked.connect(self._clear_ignore_regions)
         self.run_button.clicked.connect(self._start_run)
         self.cancel_button.clicked.connect(self._runner.cancel)
         self.clear_preview_button.clicked.connect(self.preview_label.clear_preview)
@@ -616,6 +651,7 @@ class MainWindow(QMainWindow):
             workers=self.workers.value(),
             roi=roi,
             crop_bottom_ratio=crop_bottom_ratio,
+            exclude_regions=self._exclude_regions,
             style=str(self.style_combo.currentData()),
             active_row=str(self.active_row.currentData()),
             offset_ms=self.offset_ms.value(),
@@ -632,7 +668,10 @@ class MainWindow(QMainWindow):
 
     def set_video_path(self, path: str | Path) -> None:
         selected = Path(path).expanduser()
+        unchanged_path = self.video_field.path() == str(selected)
         self.video_field.set_path(selected)
+        if unchanged_path and self._last_video_fingerprint != self._video_fingerprint(selected):
+            self._on_video_path_changed(str(selected))
 
     @Slot(str)
     def _on_video_path_changed(self, value: str) -> None:
@@ -650,6 +689,10 @@ class MainWindow(QMainWindow):
             or (previous_default is not None and Path(output_value) == previous_default)
         )
         self._last_video_path = path
+        self._last_video_fingerprint = self._video_fingerprint(value)
+        self._preview_samples = []
+        self._edit_after_preview = False
+        self._restore_video_regions()
         if path is not None and path.suffix and output_is_default:
             self.output_field.set_path(path.with_suffix(".lrc"))
         if path is not None:
@@ -664,6 +707,7 @@ class MainWindow(QMainWindow):
         custom = self.roi_mode.currentData() == "custom"
         self.custom_roi_widget.setVisible(custom)
         self.bottom_ratio.setEnabled(not custom)
+        self._refresh_region_preview()
         self._validate_form()
 
     @Slot()
@@ -681,6 +725,8 @@ class MainWindow(QMainWindow):
             self._reset_parameters()
 
     def _reset_parameters(self) -> None:
+        self._clear_ignore_regions()
+        self._preview_samples = []
         self.roi_mode.setCurrentIndex(self.roi_mode.findData("bottom"))
         self.bottom_ratio.setValue(DEFAULT_BOTTOM_RATIO_PERCENT)
         self.active_row.setCurrentIndex(self.active_row.findData(DEFAULT_ACTIVE_ROW))
@@ -711,31 +757,91 @@ class MainWindow(QMainWindow):
             4000,
         )
 
+    @staticmethod
+    def _video_fingerprint(path: str | Path) -> tuple[int, int, int, int] | None:
+        if not path:
+            return None
+        try:
+            stat = Path(path).expanduser().stat()
+        except (OSError, ValueError):
+            return None
+        return stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns
+
+    def _clear_lrc_result(self) -> None:
+        self._completed_job_spec = None
+        self._completed_video_fingerprint = None
+        self._output_path = None
+        self._review_path = None
+        self.lrc_preview.clear()
+        self.result_summary.setText("0 行")
+        for button in (
+            self.copy_lrc_button, self.open_lrc_button, self.open_output_folder_button,
+        ):
+            button.setEnabled(False)
+
+    def _can_open_lrc(self, spec: JobSpec | None = None) -> bool:
+        if self._completed_job_spec is None or self._output_path is None:
+            return False
+        try:
+            current = spec if spec is not None else self._build_job_spec()
+            return (
+                current == self._completed_job_spec
+                and self._completed_video_fingerprint is not None
+                and self._video_fingerprint(current.video_path) == self._completed_video_fingerprint
+                and self._output_path.is_file()
+            )
+        except (OSError, ValueError):
+            return False
+
     @Slot()
     def _validate_form(self) -> None:
         if not hasattr(self, "run_button"):
             return
+        fingerprint = self._video_fingerprint(self.video_field.path())
+        if fingerprint != self._last_video_fingerprint:
+            self._last_video_fingerprint = fingerprint
+            self._preview_samples = []
+            self._edit_after_preview = False
+            self._restore_video_regions()
+            self.preview_label.clear_preview()
         active = self._runner.state in ACTIVE_STATES
         message = ""
         status = "info"
         valid = True
+        can_open = False
         try:
             spec = self._build_job_spec()
-            video = Path(spec.video_path)
-            if not video.is_file():
-                raise ValueError("请选择存在的视频文件")
-            if video.suffix.lower() not in VIDEO_SUFFIXES:
-                raise ValueError("不支持该视频格式")
-            output = spec.default_output_path
-            if output.exists() and not spec.force:
-                valid = False
-                message = "输出文件已存在；启用“允许覆盖输出”后可继续"
-                status = "warning"
+            can_open = self._can_open_lrc(spec)
+            if not can_open:
+                video = Path(spec.video_path)
+                if not video.is_file():
+                    raise ValueError("请选择存在的视频文件")
+                if video.suffix.lower() not in VIDEO_SUFFIXES:
+                    raise ValueError("不支持该视频格式")
+                output = spec.default_output_path
+                if output.exists() and not spec.force:
+                    valid = False
+                    message = "输出文件已存在；启用“允许覆盖输出”后可继续"
+                    status = "warning"
         except (OSError, ValueError) as exc:
             valid = False
             message = str(exc)
             status = "error" if self.video_field.path() else "info"
 
+        if not can_open:
+            self._clear_lrc_result()
+        if active:
+            button_text = (
+                "正在取消…" if self._runner.state is RunnerState.CANCELLING
+                else "预览中…" if self._current_mode == "preview" else "生成中…"
+            )
+        else:
+            button_text = "打开 LRC" if can_open else "生成 LRC"
+        self.run_button.setText(button_text)
+        self.run_button.setAccessibleName(button_text)
+        icon = (QStyle.StandardPixmap.SP_DialogOpenButton if can_open and not active
+                else QStyle.StandardPixmap.SP_MediaPlay)
+        self.run_button.setIcon(self.style().standardIcon(icon))
         self.run_button.setEnabled(valid and not active)
         preview_valid = bool(self.video_field.path())
         if preview_valid:
@@ -745,34 +851,184 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError):
                 preview_valid = False
         self.preview_button.setEnabled(preview_valid and not active)
+        self.ignore_regions_button.setEnabled(preview_valid and not active)
+        self.clear_ignore_regions_button.setEnabled(bool(self._exclude_regions) and not active)
+        if active:
+            return
         if message and self.video_field.path():
             self.banner.set_status(message, status)
             self.banner.setVisible(True)
         elif self.banner.status() in {"warning", "error"} or not message:
             self.banner.setVisible(False)
 
+    def _video_regions_key(self) -> str | None:
+        value = self.video_field.path()
+        if not value:
+            return None
+        try:
+            path = Path(value).expanduser().resolve()
+            stat = path.stat()
+        except (OSError, ValueError):
+            return None
+        identity = f"{os.path.normcase(str(path))}|{stat.st_size}|{stat.st_mtime_ns}"
+        return "video_regions/" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    def _restore_video_regions(self) -> None:
+        self._exclude_regions = ()
+        key = self._video_regions_key()
+        if key is not None:
+            try:
+                data = json.loads(str(self._settings.value(key, "[]")))
+                if not isinstance(data, list):
+                    raise ValueError("Invalid ignore region settings")
+                self._exclude_regions = tuple(ROI.parse(region) for region in data)
+            except (TypeError, ValueError):
+                self._settings.remove(key)
+        self._update_ignore_regions_summary()
+
+    def _save_video_regions(self) -> None:
+        key = self._video_regions_key()
+        if key is None:
+            return
+        if self._exclude_regions:
+            self._settings.setValue(key, json.dumps([r.as_tuple() for r in self._exclude_regions]))
+        else:
+            self._settings.remove(key)
+
+    def _update_ignore_regions_summary(self) -> None:
+        count = len(self._exclude_regions)
+        self.ignore_regions_summary.setText(
+            f"忽略区：{count} 个（仅用于当前视频）" if count else "忽略区：未设置"
+        )
+
+    @Slot()
+    def _clear_ignore_regions(self) -> None:
+        if self._runner.is_running:
+            return
+        self._exclude_regions = ()
+        self._save_video_regions()
+        self._update_ignore_regions_summary()
+        self._refresh_region_preview()
+        self._validate_form()
+
+    def _display_roi(self) -> ROI:
+        spec = self._build_job_spec()
+        if spec.roi is not None:
+            return spec.roi
+        ratio = spec.crop_bottom_ratio or DEFAULT_CROP_BOTTOM_RATIO
+        return ROI(0.0, 1.0 - ratio, 1.0, ratio)
+
+    @Slot()
+    def _edit_ignore_regions(self) -> None:
+        if self._runner.is_running:
+            return
+        if self._preview_samples:
+            self._open_ignore_regions_editor()
+        else:
+            self._edit_after_preview = True
+            if not self._start_job("preview"):
+                self._edit_after_preview = False
+
+    def _open_ignore_regions_editor(self) -> None:
+        if self._runner.is_running:
+            return
+        if not self._preview_samples:
+            self._show_banner("预览样本无法读取，请重新生成区域预览后设置忽略区", "warning")
+            return
+        try:
+            roi = self._display_roi()
+        except ValueError as exc:
+            self._show_banner(str(exc), "error")
+            return
+        dialog = IgnoreRegionsDialog(
+            self._preview_samples, roi=roi, regions=self._exclude_regions, parent=self
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._exclude_regions = tuple(dialog.regions())
+            self._save_video_regions()
+            self._update_ignore_regions_summary()
+            self._refresh_region_preview()
+            self._validate_form()
+            self._show_banner(f"已设置 {len(self._exclude_regions)} 个忽略区；识别时会跳过红色区域", "success")
+
+    @Slot()
+    def _refresh_region_preview(self) -> None:
+        if not self._preview_samples:
+            return
+        try:
+            roi = self._display_roi()
+        except (OSError, ValueError):
+            return
+        frames: list[tuple[QPixmap, float]] = []
+        for sample in self._preview_samples:
+            image = QPixmap(sample["image_path"])
+            if image.isNull():
+                continue
+            thumbnail = image.scaledToWidth(480, Qt.TransformationMode.SmoothTransformation)
+            frames.append((thumbnail, float(sample.get("time", 0))))
+        if not frames:
+            return
+        columns = min(3, len(frames))
+        rows = math.ceil(len(frames) / columns)
+        gap = 8
+        cell_height = max(frame.height() for frame, _ in frames)
+        canvas = QPixmap(columns * 480 + (columns + 1) * gap, rows * cell_height + (rows + 1) * gap)
+        canvas.fill(QColor(24, 24, 24))
+        painter = QPainter(canvas)
+        try:
+            for index, (frame, time) in enumerate(frames):
+                left = gap + (index % columns) * (480 + gap)
+                top = gap + (index // columns) * (cell_height + gap)
+                painter.drawPixmap(left, top, frame)
+                def rectangle(region: ROI) -> QRectF:
+                    return QRectF(left + region.x * frame.width(), top + region.y * frame.height(),
+                                  region.width * frame.width(), region.height * frame.height())
+                painter.setPen(QPen(QColor(40, 220, 80), 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(rectangle(roi))
+                for region in self._exclude_regions:
+                    painter.setPen(QPen(QColor(255, 80, 80), 2))
+                    painter.setBrush(QColor(255, 60, 60, 70))
+                    painter.drawRect(rectangle(region))
+                painter.setPen(QColor(40, 220, 80))
+                painter.drawText(left + 10, top + 20, f"{time:.2f}s")
+        finally:
+            painter.end()
+        self.preview_label.setPixmap(canvas)
+
     @Slot()
     def _start_preview(self) -> None:
+        self._edit_after_preview = False
         self._start_job("preview")
 
     @Slot()
     def _start_run(self) -> None:
-        self._start_job("run")
-
-    def _start_job(self, mode: str) -> None:
         if self._runner.is_running:
             return
+        if self._can_open_lrc():
+            self._open_lrc()
+            return
+        self._start_job("run")
+
+    def _start_job(self, mode: str) -> bool:
+        if self._runner.is_running:
+            return False
+        self._validate_form()
         try:
             spec = self._build_job_spec()
         except ValueError as exc:
             self._show_banner(str(exc), "error")
-            return
+            return False
         output = spec.default_output_path
         if mode == "run" and output.exists() and not spec.force:
             self._show_banner("输出文件已存在；启用“允许覆盖输出”后可继续", "warning")
-            return
+            return False
 
         self._current_mode = mode
+        self._current_job_spec = spec
+        self._current_video_fingerprint = self._video_fingerprint(spec.video_path)
+        if mode == "run":
+            self._clear_lrc_result()
         self._current_result = None
         self.progress.setValue(0)
         self.result_tabs.setCurrentIndex(1)
@@ -781,7 +1037,10 @@ class MainWindow(QMainWindow):
         try:
             self._runner.start(spec, preview=mode == "preview")
         except (OSError, RuntimeError, ValueError) as exc:
+            self._validate_form()
             self._show_banner(str(exc), "error")
+            return False
+        return True
 
     @Slot(str)
     def _on_runner_state(self, state_value: str) -> None:
@@ -789,8 +1048,7 @@ class MainWindow(QMainWindow):
         active = state in ACTIVE_STATES
         self.setAcceptDrops(not active)
         self.settings_panel.setEnabled(not active)
-        self.run_button.setEnabled(False if active else self.run_button.isEnabled())
-        self.preview_button.setEnabled(False if active else self.preview_button.isEnabled())
+        self._validate_form()
         self.cancel_button.setEnabled(active and state is not RunnerState.CANCELLING)
         if state is RunnerState.STARTING:
             self.stage_label.setText("启动任务")
@@ -861,16 +1119,19 @@ class MainWindow(QMainWindow):
 
         output = result.get("output_path")
         review = result.get("review_path")
-        self._output_path = Path(output) if isinstance(output, str) else None
-        self._review_path = Path(review) if isinstance(review, str) else None
-        if self._output_path is None or not self._output_path.is_file():
+        output_path = Path(output) if isinstance(output, str) else None
+        if output_path is None or not output_path.is_file():
             self._on_failed("任务完成，但 LRC 文件不可读取")
             return
         try:
-            content = self._output_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            content = output_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
             self._on_failed(f"无法读取 LRC：{exc}")
             return
+        self._output_path = output_path
+        self._review_path = Path(review) if isinstance(review, str) else None
+        self._completed_job_spec = self._current_job_spec
+        self._completed_video_fingerprint = self._current_video_fingerprint
         self.lrc_preview.setPlainText(content)
         line_count = len(content.splitlines())
         self.result_summary.setText(f"{line_count} 行")
@@ -879,8 +1140,12 @@ class MainWindow(QMainWindow):
         self.open_output_folder_button.setEnabled(True)
         self.result_tabs.setCurrentIndex(0)
         self.stage_label.setText("生成完成")
-        self._show_banner(f"已生成 {line_count} 行 LRC", "success")
-        self.statusBar().showMessage(str(self._output_path))
+        self._validate_form()
+        if self._can_open_lrc():
+            self._show_banner(f"已生成 {line_count} 行 LRC", "success")
+            self.statusBar().showMessage(str(self._output_path))
+        else:
+            self._show_banner("任务已完成，但视频或参数已变化，请重新生成 LRC", "warning")
 
     @Slot(str)
     def _on_preview_ready(self, path: str) -> None:
@@ -889,9 +1154,34 @@ class MainWindow(QMainWindow):
             self._show_banner("预览任务完成，但图片无法读取", "error")
             return
         self.preview_label.setPixmap(pixmap)
+        self._preview_samples = []
+        try:
+            metadata = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
+            current_video = os.path.normcase(str(self._build_job_spec().video_path))
+            preview_video = os.path.normcase(str(Path(metadata["video_path"]).resolve()))
+            if current_video == preview_video:
+                for sample in metadata["samples"]:
+                    if not isinstance(sample, dict) or sample.get("status") != "ok":
+                        continue
+                    image_path = sample.get("image_path")
+                    if not isinstance(image_path, str) or not Path(image_path).is_file():
+                        continue
+                    try:
+                        sample_time = float(sample.get("time", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(sample_time):
+                        self._preview_samples.append({**sample, "time": sample_time})
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        self._refresh_region_preview()
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
+        if self._current_mode != "preview":
+            self._completed_job_spec = None
+        self._edit_after_preview = False
+        self._validate_form()
         self.progress.setRange(0, 100)
         self.stage_label.setText("处理失败")
         self._show_banner(message, "error")
@@ -900,6 +1190,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_cancelled(self, message: str) -> None:
+        self._edit_after_preview = False
         self.progress.setRange(0, 100)
         self.stage_label.setText("已取消")
         self._show_banner(message or "任务已取消；缓存已保留", "info")
@@ -920,7 +1211,12 @@ class MainWindow(QMainWindow):
             self._show_banner(terminal_text, terminal_status)
         if self._close_after_finish:
             self._close_after_finish = False
+            self._edit_after_preview = False
             QTimer.singleShot(0, self.close)
+        elif self._edit_after_preview:
+            self._edit_after_preview = False
+            if self._runner.state is RunnerState.SUCCEEDED:
+                QTimer.singleShot(0, self._open_ignore_regions_editor)
 
     def _show_banner(self, text: str, status: str) -> None:
         self.banner.set_status(text, status)
@@ -933,11 +1229,18 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _open_lrc(self) -> None:
-        if self._output_path is not None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._output_path)))
+        if not self._can_open_lrc():
+            self._validate_form()
+            return
+        if self._output_path is not None and self._output_path.is_file():
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._output_path))):
+                self._show_banner("无法打开 LRC，请检查系统默认关联程序", "error")
 
     @Slot()
     def _open_output_folder(self) -> None:
+        if not self._can_open_lrc():
+            self._validate_form()
+            return
         if self._output_path is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._output_path.parent)))
 

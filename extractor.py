@@ -10,7 +10,10 @@ import sys
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+
+from regions import normalize_exclude_regions, parse_normalized_region, region_to_pixels
+from utils import atomic_write_json
 
 
 DEFAULT_FPS = 4
@@ -295,30 +298,10 @@ def probe_video(
 def parse_normalized_roi(value: str | Sequence[float]) -> tuple[float, float, float, float]:
     """Parse ``x,y,w,h`` normalized coordinates and validate their bounds."""
 
-    if isinstance(value, str):
-        parts: Iterable[Any] = (part.strip() for part in value.split(","))
-    else:
-        parts = value
     try:
-        coordinates = tuple(float(part) for part in parts)
-    except (TypeError, ValueError) as exc:
-        raise ROIError("ROI must be four numbers in x,y,w,h form") from exc
-
-    if len(coordinates) != 4:
-        raise ROIError("ROI must contain exactly four numbers: x,y,w,h")
-    x, y, width, height = coordinates
-    if not all(math.isfinite(item) for item in coordinates):
-        raise ROIError("ROI values must be finite numbers")
-    if x < 0 or y < 0 or width <= 0 or height <= 0:
-        raise ROIError("ROI x/y must be non-negative and width/height must be positive")
-    tolerance = 1e-9
-    if x + width > 1 + tolerance or y + height > 1 + tolerance:
-        raise ROIError("ROI must stay inside normalized bounds 0..1")
-    return x, y, width, height
-
-
-def _pixel_edge(value: float, size: int) -> int:
-    return int(math.floor(value * size + 0.5))
+        return parse_normalized_region(value, label="ROI")
+    except ValueError as exc:
+        raise ROIError(str(exc)) from exc
 
 
 def resolve_roi(
@@ -349,12 +332,9 @@ def resolve_roi(
         source = "crop_bottom_ratio"
 
     x, y, width, height = normalized
-    left = min(frame_width - 1, max(0, _pixel_edge(x, frame_width)))
-    top = min(frame_height - 1, max(0, _pixel_edge(y, frame_height)))
-    right = min(frame_width, max(left + 1, _pixel_edge(x + width, frame_width)))
-    bottom = min(frame_height, max(top + 1, _pixel_edge(y + height, frame_height)))
-    pixel_width = right - left
-    pixel_height = bottom - top
+    left, top, pixel_width, pixel_height = region_to_pixels(
+        normalized, frame_width, frame_height
+    )
 
     return {
         "source": source,
@@ -451,8 +431,10 @@ def build_filter_chain(
         raise ROIError("Resolved ROI must contain integer x/y/width/height") from exc
     if min(width, height) <= 0 or min(x, y) < 0:
         raise ROIError("Resolved ROI pixels are invalid")
+    # Chroma subsampling otherwise rounds odd crop edges and sizes down.
+    exact = ":exact=1" if any(value % 2 for value in (x, y, width, height)) else ""
     return (
-        f"setpts=PTS-STARTPTS,crop={width}:{height}:{x}:{y},"
+        f"setpts=PTS-STARTPTS,crop={width}:{height}:{x}:{y}{exact},"
         f"fps={_fps_text(fps)}"
     )
 
@@ -613,17 +595,11 @@ def _import_preview_dependencies() -> tuple[Any, Any]:
     return cv2, numpy
 
 
-def _orient_preview_frame(frame: Any, video_info: Mapping[str, Any], cv2: Any) -> Any:
+def _orient_preview_frame(
+    frame: Any, video_info: Mapping[str, Any], cv2: Any, *, auto_oriented: bool = False
+) -> Any:
     rotation = int(video_info.get("rotation", 0)) % 360
-    if rotation not in (90, 180, 270):
-        return frame
-
-    height, width = frame.shape[:2]
-    display_size = (
-        int(video_info.get("display_width", width)),
-        int(video_info.get("display_height", height)),
-    )
-    if (width, height) == display_size:
+    if auto_oriented or rotation not in (90, 180, 270):
         return frame
     if rotation == 90:
         return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -661,12 +637,13 @@ def create_roi_preview(
     roi: str | Sequence[float] | None = None,
     *,
     crop_bottom_ratio: float | None = None,
+    exclude_regions: Sequence[Sequence[float]] = (),
     sample_count: int = 6,
     thumbnail_width: int = 480,
     video_info: Mapping[str, Any] | None = None,
     ffprobe: str | Path = "ffprobe",
 ) -> dict[str, Any]:
-    """Draw the ROI on samples from the beginning, middle, and end of a video."""
+    """Draw ROI/exclusions and publish unannotated samples for an editor."""
 
     path = Path(video_path).expanduser()
     if not path.is_file():
@@ -674,6 +651,9 @@ def create_roi_preview(
     if thumbnail_width < 64:
         raise ValueError("thumbnail_width must be at least 64 pixels")
 
+    exclusions = normalize_exclude_regions(exclude_regions)
+    destination = Path(output_path).expanduser().resolve()
+    samples_dir = destination.parent / f"{destination.stem}_frames"
     metadata = dict(video_info) if video_info is not None else probe_video(path, ffprobe)
     resolved_roi = resolve_roi(metadata, roi, crop_bottom_ratio)
     cv2, np = _import_preview_dependencies()
@@ -682,8 +662,12 @@ def create_roi_preview(
         capture.release()
         raise RuntimeError(f"OpenCV cannot open input video for ROI preview: {path}")
 
+    # Apply rotation ourselves, including 180 degrees and square videos where
+    # dimensions cannot tell us whether OpenCV has already oriented a frame.
+    auto_oriented = False
     if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
-        capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+        if not capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0):
+            auto_oriented = bool(capture.get(cv2.CAP_PROP_ORIENTATION_AUTO))
     duration = float(metadata.get("duration") or 0.0)
     if duration <= 0 and hasattr(cv2, "CAP_PROP_FRAME_COUNT"):
         count = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -696,7 +680,7 @@ def create_roi_preview(
     sample_records: list[dict[str, Any]] = []
     normalized = resolved_roi["normalized"]
     try:
-        for sample_time in sample_times:
+        for sample_index, sample_time in enumerate(sample_times, start=1):
             capture.set(cv2.CAP_PROP_POS_MSEC, sample_time * 1000)
             ok, frame = capture.read()
             if not ok or frame is None:
@@ -705,7 +689,7 @@ def create_roi_preview(
                 )
                 continue
 
-            frame = _orient_preview_frame(frame, metadata, cv2)
+            frame = _orient_preview_frame(frame, metadata, cv2, auto_oriented=auto_oriented)
             frame_height, frame_width = frame.shape[:2]
             current_roi = resolve_roi(
                 {"display_width": frame_width, "display_height": frame_height},
@@ -717,12 +701,33 @@ def create_roi_preview(
                 ),
                 None,
             )
+            sample_path = samples_dir / f"sample_{sample_index:03d}.jpg"
+            unannotated = frame
+            if frame_width > 1280:
+                unannotated = cv2.resize(
+                    frame,
+                    (1280, max(1, round(frame_height * 1280 / frame_width))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            _write_cv_image(sample_path, unannotated, cv2)
+
             pixels = current_roi["pixels"]
             x1, y1 = pixels["x"], pixels["y"]
             x2 = min(frame_width - 1, x1 + pixels["width"] - 1)
             y2 = min(frame_height - 1, y1 + pixels["height"] - 1)
             annotated = frame.copy()
             line_width = max(2, round(min(frame_width, frame_height) / 300))
+            for region in exclusions:
+                ex, ey, ew, eh = region_to_pixels(region, frame_width, frame_height)
+                patch = annotated[ey : ey + eh, ex : ex + ew]
+                patch[:] = (
+                    patch.astype(np.float32) * 0.65
+                    + np.asarray((0, 0, 255), dtype=np.float32) * 0.35
+                ).astype(np.uint8)
+                cv2.rectangle(
+                    annotated, (ex, ey), (ex + ew - 1, ey + eh - 1),
+                    (0, 0, 255), line_width,
+                )
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (40, 220, 80), line_width)
             cv2.putText(
                 annotated,
@@ -743,6 +748,7 @@ def create_roi_preview(
                 {
                     "time": sample_time,
                     "status": "ok",
+                    "image_path": str(sample_path),
                     "frame_width": frame_width,
                     "frame_height": frame_height,
                     "roi": pixels,
@@ -767,10 +773,25 @@ def create_roi_preview(
         left = gap + column * (thumbnail_width + gap)
         canvas[top : top + frame.shape[0], left : left + frame.shape[1]] = frame
 
-    destination = Path(output_path).expanduser().resolve()
     _write_cv_image(destination, canvas, cv2)
+    metadata_path = destination.with_suffix(".json")
+    atomic_write_json(
+        metadata_path,
+        {
+            "version": 1,
+            "video_path": str(path.resolve()),
+            "roi": [normalized[key] for key in ("x", "y", "width", "height")],
+            "exclude_regions": [list(region) for region in exclusions],
+            "samples": [
+                {key: value for key, value in sample.items() if key != "roi"}
+                for sample in sample_records
+            ],
+        },
+    )
     return {
         "output_path": str(destination),
+        "metadata_path": str(metadata_path),
+        "exclude_regions": [list(region) for region in exclusions],
         "video": metadata,
         "roi": resolved_roi,
         "sample_count": len(annotated_frames),

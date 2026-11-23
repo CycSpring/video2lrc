@@ -243,3 +243,22 @@ def test_process_runner_collapses_empty_frame_warnings_and_preserves_other_logs(
         "转场或无字幕画面通常属于正常情况。"
     )
     assert runner._suppressed_empty_ocr_warnings == 0
+
+
+def test_job_spec_sends_multiple_ignore_regions_without_changing_roi() -> None:
+    rectangles = [[0.0, 0.7, 0.2, 0.3], [0.8, 0.0, 0.2, 0.1]]
+    spec = JobSpec("song.mp4", crop_bottom_ratio=0.14, exclude_regions=rectangles)
+    rectangles[0][0] = 0.5
+    args = spec.to_cli_args(preview=True)
+    values = [args[i + 1] for i, arg in enumerate(args) if arg == "--exclude-region"]
+
+    assert values == ["0,0.7,0.2,0.3", "0.8,0,0.2,0.1"]
+    assert spec.exclude_regions == (ROI(0, 0.7, 0.2, 0.3), ROI(0.8, 0, 0.2, 0.1))
+    assert args[args.index("--crop-bottom-ratio") + 1] == "0.14"
+    assert "--exclude-region" not in JobSpec("song.mp4").to_cli_args()
+
+
+@pytest.mark.parametrize("regions", [None, [(0.9, 0, 0.2, 1)], [(0, 0, float("nan"), 1)], [(0, 0, 1)]])
+def test_job_spec_rejects_invalid_ignore_regions(regions: object) -> None:
+    with pytest.raises(ValueError, match="Invalid ignore region"):
+        JobSpec("song.mp4", exclude_regions=regions)

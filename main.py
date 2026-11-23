@@ -106,6 +106,10 @@ def build_parser() -> argparse.ArgumentParser:
     roi_group.add_argument("--crop-bottom-ratio", type=_unit_float, default=None, help=f"bottom crop ratio (default: {DEFAULT_CROP_BOTTOM_RATIO})")
     roi_group.add_argument("--roi", type=_roi, help="normalized subtitle ROI: x,y,w,h")
     parser.add_argument("--preview-roi", action="store_true", help="write a multi-timestamp ROI preview and exit")
+    parser.add_argument(
+        "--exclude-region", type=_roi, action="append", default=[],
+        metavar="X,Y,W,H", help="ignore a normalized full-frame rectangle (repeatable)",
+    )
     parser.add_argument("--active-row", choices=ACTIVE_ROW_CHOICES, default=DEFAULT_ACTIVE_ROW, help=f"active row for two-line subtitles (default: {DEFAULT_ACTIVE_ROW})")
     parser.add_argument("--offset-ms", type=int, default=DEFAULT_OFFSET_MS, help="global timestamp offset in milliseconds")
     parser.add_argument("--confidence-threshold", type=_confidence, default=DEFAULT_CONFIDENCE_THRESHOLD, help="minimum OCR confidence")
@@ -178,6 +182,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         style=args.style,
         crop_bottom_ratio=crop_bottom_ratio,
         roi=args.roi,
+        exclude_regions=tuple(args.exclude_region),
         preview_roi=args.preview_roi,
         active_row=args.active_row,
         offset_ms=args.offset_ms,

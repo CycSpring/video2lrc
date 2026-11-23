@@ -44,7 +44,15 @@ from extractor import (
     resolve_roi,
 )
 from lrc_writer import write_lrc
-from ocr import ocr_all_frames
+from ocr import (
+    DEFAULT_EXCLUSION_OVERLAP_THRESHOLD,
+    EXCLUSION_FILTER_VERSION,
+    SUBTITLE_FILTER_VERSION,
+    VISUAL_LINE_VERSION,
+    ocr_all_frames,
+    refine_subtitle_frames,
+)
+from regions import normalize_exclude_regions
 from utils import atomic_write_json, text_variants
 
 
@@ -63,7 +71,7 @@ def _default_work_root(*, frozen: bool | None = None) -> Path:
 
 DEFAULT_WORK_ROOT = _default_work_root()
 DATA_FORMAT_VERSION = 3
-DETECTOR_ALGORITHM_VERSION = 8
+DETECTOR_ALGORITHM_VERSION = 15
 
 
 class PipelineError(RuntimeError):
@@ -95,6 +103,7 @@ class PipelineOptions:
     strict: bool = False
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
+    exclude_regions: tuple[tuple[float, float, float, float], ...] = ()
 
 
 def _utc_now() -> str:
@@ -309,9 +318,11 @@ def _invalidate_stages(
         atomic_write_json(manifest_path, manifest)
 
 
-def _clean_ocr_results(frames: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _clean_ocr_results(
+    frames: Sequence[Mapping[str, Any]], *, active_row: str = "auto",
+) -> list[dict[str, Any]]:
     cleaned: list[dict[str, Any]] = []
-    for source in frames:
+    for source in refine_subtitle_frames(frames, active_row=active_row):
         frame = dict(source)
         variants = text_variants(str(frame.get("text", "")))
         frame.update(variants)
@@ -431,6 +442,7 @@ def _validate_frame_index(
 
 
 def _validate_options(options: PipelineOptions) -> None:
+    normalize_exclude_regions(options.exclude_regions)
     if not math.isfinite(float(options.fps)) or options.fps <= 0:
         raise ValueError("fps must be greater than zero")
     if not isinstance(options.workers, int) or isinstance(options.workers, bool) or options.workers < 1:
@@ -512,6 +524,7 @@ def _run_pipeline(
     cancellation: Any = None,
 ) -> dict[str, Any]:
     _validate_options(options)
+    exclude_regions = normalize_exclude_regions(options.exclude_regions)
     video_path = Path(options.video_path).expanduser().resolve()
     fingerprint = fingerprint_file(video_path)
 
@@ -597,6 +610,8 @@ def _run_pipeline(
         )
         stage_completed("prepare", video=video_info, roi=resolved_roi)
 
+        crop_pixels = resolved_roi.get("pixels", resolved_roi)
+        exact_crop = any(int(crop_pixels[key]) % 2 for key in ("x", "y", "width", "height"))
         extract_key = _stable_hash(
             {
                 "version": DATA_FORMAT_VERSION,
@@ -608,6 +623,7 @@ def _run_pipeline(
                 "roi": resolved_roi,
                 "fps": options.fps,
                 "ffmpeg": media_tools,
+                **({"crop_exact": True} if exact_crop else {}),
             }
         )
 
@@ -619,17 +635,30 @@ def _run_pipeline(
                 video_path,
                 preview_path,
                 roi=options.roi,
+                exclude_regions=exclude_regions,
                 crop_bottom_ratio=options.crop_bottom_ratio,
                 video_info=video_info,
                 ffprobe=options.ffprobe,
             )
-            preview_key = _stable_hash({"extract": extract_key, "preview": True})
+            preview_key = _stable_hash(
+                {"extract": extract_key, "preview": True, "exclude_regions": exclude_regions}
+            )
+            preview_metadata_path = preview_path.with_suffix(".json")
+            preview_artifacts = [preview_path]
+            if preview_metadata_path.is_file():
+                preview_artifacts.append(preview_metadata_path)
+            if isinstance(preview_result, Mapping):
+                preview_artifacts.extend(
+                    Path(sample["image_path"])
+                    for sample in preview_result.get("samples", [])
+                    if sample.get("status") == "ok" and sample.get("image_path")
+                )
             _record_stage(
                 manifest,
                 manifest_path,
                 "preview",
                 preview_key,
-                [preview_path],
+                preview_artifacts,
                 details=preview_result if isinstance(preview_result, Mapping) else None,
             )
             stage_completed(
@@ -644,10 +673,14 @@ def _run_pipeline(
                 "run_dir": str(run_dir),
                 "manifest_path": str(manifest_path),
                 "preview_path": str(preview_path),
+                "preview_metadata_path": str(preview_metadata_path),
+                "exclude_regions": [list(region) for region in exclude_regions],
                 "video": video_info,
                 "roi": resolved_roi,
             }
             artifact("roi_preview", preview_path)
+            if preview_metadata_path.is_file():
+                artifact("roi_preview_metadata", preview_metadata_path)
             artifact("manifest", manifest_path)
             emit_event(events, "completed", result=result)
             return result
@@ -667,6 +700,15 @@ def _run_pipeline(
                 "engine_kwargs": ocr_engine_kwargs,
                 "active_row": options.active_row,
                 "adapter_version": DATA_FORMAT_VERSION,
+                "visual_line_version": VISUAL_LINE_VERSION,
+                **(
+                    {
+                        "exclude_regions": exclude_regions,
+                        "exclusion_filter_version": EXCLUSION_FILTER_VERSION,
+                        "exclusion_overlap_threshold": DEFAULT_EXCLUSION_OVERLAP_THRESHOLD,
+                    }
+                    if exclude_regions else {}
+                ),
             }
         )
         detector_key = _stable_hash(
@@ -678,6 +720,7 @@ def _run_pipeline(
                 "min_line_gap_ms": options.min_line_gap_ms,
                 "max_blank_frames_inside_line": options.max_blank_frames_inside_line,
                 "detector_version": DETECTOR_ALGORITHM_VERSION,
+                "subtitle_filter_version": SUBTITLE_FILTER_VERSION,
             }
         )
 
@@ -718,7 +761,7 @@ def _run_pipeline(
                     LOGGER.warning("Ignoring invalid OCR cache: %s", exc)
                 if raw_results is not None:
                     stage_started("ocr", reuse_candidate=True)
-                    clean_results = _clean_ocr_results(raw_results)
+                    clean_results = _clean_ocr_results(raw_results, active_row=options.active_row)
                     atomic_write_json(ocr_clean_path, clean_results)
                     try:
                         _validate_ocr_results(raw_results, ocr_raw_path)
@@ -845,6 +888,8 @@ def _run_pipeline(
                         engine_kwargs=ocr_engine_kwargs,
                         confidence_threshold=options.confidence_threshold,
                         active_row=options.active_row,
+                        exclude_regions=exclude_regions,
+                        resolved_roi=resolved_roi,
                         progress_callback=on_ocr_progress,
                         cancellation_callback=(
                             (lambda: check_cancellation(cancellation))
@@ -853,7 +898,7 @@ def _run_pipeline(
                         ),
                     )
                 )
-                clean_results = _clean_ocr_results(raw_results)
+                clean_results = _clean_ocr_results(raw_results, active_row=options.active_row)
                 atomic_write_json(ocr_raw_path, raw_results)
                 atomic_write_json(ocr_clean_path, clean_results)
                 _validate_ocr_results(raw_results, ocr_raw_path)
