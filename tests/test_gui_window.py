@@ -933,10 +933,21 @@ def test_windows11_main_window_numeric_buttons_receive_real_mouse_clicks(
     original_font = app.font()
     # The offscreen plugin cannot discover Windows fonts; mirror the bootstrap
     # font only for this layout QA without changing the application theme.
-    font_path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc"
-    font_id = QFontDatabase.addApplicationFont(str(font_path)) if font_path.is_file() else -1
-    if font_id >= 0:
-        app.setFont(QFont("Microsoft YaHei UI", 9))
+    fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    font_id = -1
+    for font_filename, family_hint in (
+        ("msyh.ttc", "Microsoft YaHei UI"),
+        ("segoeui.ttf", "Segoe UI"),
+        ("arial.ttf", "Arial"),
+    ):
+        font_path = fonts_dir / font_filename
+        if font_path.is_file():
+            font_id = QFontDatabase.addApplicationFont(str(font_path))
+            if font_id >= 0:
+                families = QFontDatabase.applicationFontFamilies(font_id)
+                family = family_hint if family_hint in families else (families[0] if families else family_hint)
+                app.setFont(QFont(family, 9))
+                break
     app.setStyle("windows11")
     apply_theme(app)
     window = MainWindow(settings=_settings(tmp_path, "native-spin-mouse"))
