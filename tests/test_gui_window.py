@@ -569,7 +569,13 @@ def test_changed_generation_parameters_restore_generate_button(
             widget.setChecked(not widget.isChecked())
         else:
             widget = getattr(window, parameter)
-            widget.setValue(widget.value() + widget.singleStep())
+            step = widget.singleStep()
+            target = (
+                widget.value() + step
+                if widget.value() + step <= widget.maximum()
+                else widget.value() - step
+            )
+            widget.setValue(target)
         assert window.run_button.text() == "生成 LRC"
         assert not window.open_lrc_button.isEnabled()
         assert not window.copy_lrc_button.isEnabled()
@@ -963,10 +969,18 @@ def test_windows11_main_window_numeric_buttons_receive_real_mouse_clicks(
             scroll.ensureWidgetVisible(box)
             app.processEvents()
             original = box.value()
-            for control, expected in (
-                (QStyle.SubControl.SC_SpinBoxUp, original + box.singleStep()),
-                (QStyle.SubControl.SC_SpinBoxDown, original),
-            ):
+            step = box.singleStep()
+            if original + step <= box.maximum():
+                sequence = (
+                    (QStyle.SubControl.SC_SpinBoxUp, original + step),
+                    (QStyle.SubControl.SC_SpinBoxDown, original),
+                )
+            else:
+                sequence = (
+                    (QStyle.SubControl.SC_SpinBoxDown, original - step),
+                    (QStyle.SubControl.SC_SpinBoxUp, original),
+                )
+            for control, expected in sequence:
                 option = QStyleOptionSpinBox()
                 box.initStyleOption(option)
                 rect = box.style().subControlRect(
