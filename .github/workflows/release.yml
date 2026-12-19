@@ -144,6 +144,8 @@ jobs:
 
           - Native Qt Widgets interface with no Electron or embedded browser.
           - Burned-in lyric OCR to editable line-level LRC.
+          - Multi-rectangle visual exclusion region editor (`--exclude-region`) to mask fixed watermarks, covers, and singer names.
+          - Improved subtitle track filtering, sparse ASCII background-artifact filtering, fused affix merging, and single-frame OCR jitter deduplication.
           - Phrase spacing, ROI preview, cache reuse, cancellation, and recommended-default reset.
           - Terminal color codes are removed and routine no-text OCR warnings are collapsed into a clear summary.
           - FFmpeg and FFprobe are bundled; no separate media-tool setup is required.
